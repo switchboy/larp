@@ -1306,6 +1306,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub frame_batches: Option<FrameBatches>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2031,6 +2032,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    frame_batches: Some(FrameBatches {
+        // push r15, r14, r13.
+        begin: Function { rva: 0x8F_65B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        pool: 0x99A_AD38,
+        capacity_at: 0x0C,
+        in_use_at: 0x10,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2065,6 +2073,30 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The title's frame batch contexts (#2989): a fixed pool (three on the
+/// Series S profile, from the title's config) of which every parallel
+/// batch of its job graph takes one. A context goes back when the last job
+/// of its batch lets it go, so the pool counts the batches whose jobs have
+/// not all finished. When none is free the taking function breaks
+/// (`int3` at title+0x8F67E7, exception 0x80000003): the console's
+/// scheduling never has that many batches open at once.
+///
+/// Nothing here changes what the title does: the layer counts how many
+/// contexts were in use as each batch began (`larp_gpu::batches`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBatches {
+    /// The function that takes a context and begins a batch on it: four
+    /// register arguments and one on the stack, kept as they are.
+    pub begin: Function,
+    /// Offset in the image of the pointer to the pool.
+    pub pool: usize,
+    /// Offsets in the pool of its capacity and of the contexts in use
+    /// (u32 each; the title's take and give change the second with
+    /// `lock inc` and `lock dec`).
+    pub capacity_at: usize,
+    pub in_use_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

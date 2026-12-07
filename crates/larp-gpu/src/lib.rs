@@ -23,6 +23,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+pub mod batches;
 mod byteviews;
 mod pix;
 mod made;
