@@ -2268,6 +2268,57 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The function that begins a frame batch, as it was (`frame_batches`).
+static FRAME_BATCH_BEGIN: AtomicUsize = AtomicUsize::new(0);
+/// The pointer to the title's pool of batch contexts, and the offsets in it
+/// of its capacity and of the contexts in use.
+static FRAME_BATCH_POOL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// In place of the title's beginning of a frame batch: four register
+/// arguments and a fifth on the stack (the function reads nothing above
+/// it), `rax` passed back. The pool's counters are read first, then the
+/// function runs as it was.
+extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    let [pointer, capacity_at, in_use_at] = FRAME_BATCH_POOL.each_ref().map(|at| at.load(Ordering::Acquire));
+    // SAFETY: `pointer` lies in the image; the title made the pool before its
+    // job graph began a batch (the function itself reads the pool without a
+    // check). The counters are aligned u32s that the title changes with locked
+    // instructions, read here as atomics.
+    let pool = unsafe { (pointer as *const usize).read_volatile() };
+    if pool != 0 {
+        let read = |at: usize| unsafe { (*((pool + at) as *const std::sync::atomic::AtomicU32)).load(Ordering::Relaxed) };
+        larp_gpu::batches::began(read(in_use_at), read(capacity_at));
+    }
+    // SAFETY: the function as it was, with its arguments.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(FRAME_BATCH_BEGIN.load(Ordering::Acquire)) };
+    original(a, b, c, d, e)
+}
+
+/// Detours the title's beginning of a frame batch in the image at `base`,
+/// if it is a build we have it for, so the frame line counts how full the
+/// pool of batch contexts gets (#2989; `larp_gpu::batches`). What the title
+/// does is unchanged. Call before the title runs.
+pub fn frame_batches(blake3_hex: &str, base: usize) {
+    let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batches.as_ref()) else {
+        tracing::debug!("hook: none for this build (frame batches): their pool is not counted");
+        return;
+    };
+    for (slot, value) in FRAME_BATCH_POOL.iter().zip([base + b.pool, b.capacity_at, b.in_use_at]) {
+        slot.store(value, Ordering::Release);
+    }
+    let f = &b.begin;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry's
+    // bytes compared by the detour, and no title code runs yet; the hook has the
+    // function's signature.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_batch_begin as *const () as usize, &FRAME_BATCH_BEGIN)
+    } {
+        Ok(()) => tracing::debug!("hook: the frame batches' beginning at title+{:#x} (their pool counted)", f.rva),
+        Err(e) => tracing::warn!("hook: the frame batches' beginning at title+{:#x} not placed: {e}; their pool is not counted", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
