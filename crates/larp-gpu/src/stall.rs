@@ -311,6 +311,16 @@ pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
+/// Every thread's stack now, for a caller that keeps its own once-per-run
+/// rule (`crate::batches`, a frame batch held far past a frame): `why`
+/// is said first. False where nothing prints stacks.
+pub(crate) fn stacks_now(why: &str) -> bool {
+    let Some(dump) = STACKS.get() else { return false };
+    tracing::warn!("{why}; every thread's stack follows");
+    dump();
+    true
+}
+
 /// Every thread's stack, once per run: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). At the second
 /// report of a stall, three times `LARP_STALL_S` without a frame: a

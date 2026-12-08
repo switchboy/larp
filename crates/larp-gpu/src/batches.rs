@@ -240,6 +240,17 @@ impl Holds {
 static TALLY: Tally = Tally::new();
 static HOLDS: Mutex<Holds> = Mutex::new(Holds::new());
 
+/// A hold this long is far past a frame (holds in play are some 50 to 100
+/// ms; the one before the breakpoint in #2989 was 1111 ms): the first in a
+/// run has every thread's stack printed, to show where its jobs wait.
+const LONG_HOLD_NS: u64 = 500_000_000;
+static LONG_HOLD_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The first context of `held` (index, kind, age) held past [`LONG_HOLD_NS`].
+fn long_hold(held: &[(usize, u32, u64)]) -> Option<(usize, u32, u64)> {
+    held.iter().copied().filter(|&(.., ns)| ns >= LONG_HOLD_NS).max_by_key(|&(.., ns)| ns)
+}
+
 fn now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_nanos() as u64
@@ -261,6 +272,18 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>)
     let now = now_ns();
     let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     holds.look(now, looks);
+    let long = if LONG_HOLD_SAID.load(Relaxed) { None } else { long_hold(&holds.held(now)) };
+    if let Some((i, held_kind, ns)) = long
+        && !LONG_HOLD_SAID.swap(true, Relaxed)
+    {
+        // Not under the lock: the dump suspends every other thread in turn.
+        drop(holds);
+        crate::stall::stacks_now(&format!(
+            "frame batches: context {i} (batch kind {held_kind:#x}) held {} ms, far past a frame (said once a run, #2989)",
+            ms(ns)
+        ));
+        holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    }
     if TALLY.began(in_use, capacity) {
         let held: Vec<String> = holds
             .held(now)
@@ -481,6 +504,15 @@ mod tests {
         let mut out = [Look { refs: 9, kind: 9 }; MOST];
         look_at(&c, 1, &mut out, &|_, _| false);
         assert_eq!(out[0], Look::default());
+    }
+
+    #[test]
+    fn only_a_hold_far_past_a_frame_is_long_and_the_oldest_is_named() {
+        assert_eq!(long_hold(&[(0, 0x3e, 92 * MS), (1, 0x33, 499 * MS)]), None);
+        assert_eq!(
+            long_hold(&[(0, 0x3e, 600 * MS), (1, 0x2002c, 1111 * MS), (2, 0x10, 40 * MS)]),
+            Some((1, 0x2002c, 1111 * MS))
+        );
     }
 
     #[test]
