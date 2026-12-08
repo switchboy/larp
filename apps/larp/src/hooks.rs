@@ -2274,14 +2274,14 @@ static FRAME_BATCH_BEGIN: AtomicUsize = AtomicUsize::new(0);
 /// its capacity, the contexts in use, their storage, their size and their
 /// pages' counts, and the offsets in a context of its open references and
 /// its batch's kind.
-static FRAME_BATCH_POOL: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static FRAME_BATCH_POOL: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 /// In place of the title's beginning of a frame batch: four register
 /// arguments (the third the batch's kind) and a fifth on the stack (the
 /// function reads nothing above it), `rax` passed back. The pool and its
 /// contexts are read first, then the function runs as it was.
 extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
-    let [pointer, capacity_at, in_use_at, storage_at, stride_at, pages_at, refs_at, kind_at] =
+    let [pointer, capacity_at, in_use_at, storage_at, stride_at, pages_at, refs_at, kind_at, nodes_at] =
         FRAME_BATCH_POOL.each_ref().map(|at| at.load(Ordering::Acquire));
     // SAFETY: `pointer` lies in the image; the title made the pool before its
     // job graph began a batch (the function itself reads the pool without a
@@ -2303,8 +2303,10 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
             pages: word(pool + pages_at),
             refs_at,
             kind_at,
+            nodes_at,
         });
-        larp_gpu::batches::began(counter(pool + in_use_at), counter(pool + capacity_at), c as u32, contexts.as_ref());
+        // The first argument is the job graph, whose node table names the batch's node.
+        larp_gpu::batches::began(counter(pool + in_use_at), counter(pool + capacity_at), c as u32, contexts.as_ref(), a as usize);
     }
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
@@ -2321,7 +2323,7 @@ pub fn frame_batches(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: none for this build (frame batches): their pool is not counted");
         return;
     };
-    let values = [base + b.pool, b.capacity_at, b.in_use_at, b.storage_at, b.stride_at, b.pages_at, b.refs_at, b.kind_at];
+    let values = [base + b.pool, b.capacity_at, b.in_use_at, b.storage_at, b.stride_at, b.pages_at, b.refs_at, b.kind_at, b.nodes_at];
     for (slot, value) in FRAME_BATCH_POOL.iter().zip(values) {
         slot.store(value, Ordering::Release);
     }
