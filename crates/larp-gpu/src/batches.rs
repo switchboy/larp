@@ -52,6 +52,51 @@ pub struct Contexts {
     /// kind (u32, unaligned).
     pub refs_at: usize,
     pub kind_at: usize,
+    /// Offset in the job graph of its node table (see [`node_record`]).
+    pub nodes_at: usize,
+}
+
+/// A batch's kind as the title reads it: the node's group (the third
+/// byte, i8) and index (the low half, i16); the top byte is not used.
+/// None where either is negative, which names no node.
+fn node_of(kind: u32) -> Option<(usize, usize)> {
+    let (group, index) = ((kind >> 16) as u8 as i8, kind as u16 as i16);
+    (group >= 0 && index >= 0).then_some((group as usize, index as usize))
+}
+
+/// A group record's size, where its node records start, and a node record's size.
+const GROUP: usize = 16;
+const GROUP_NODES_AT: usize = 8;
+const NODE: usize = 36;
+
+/// The job graph's record of `kind`'s node, as `read` finds it: the node
+/// table at `graph + nodes_at`, the group's record in it, the group's nodes
+/// from the pointer at its +8 (title+0x8F6570 finds a batch's node so).
+fn node_record(graph: usize, nodes_at: usize, kind: u32, read: Read) -> Option<[u8; NODE]> {
+    let (group, index) = node_of(kind)?;
+    let word = |at: usize| {
+        let mut b = [0u8; 8];
+        read(at, &mut b).then(|| usize::from_le_bytes(b)).filter(|&p| p != 0)
+    };
+    let table = word(graph.checked_add(nodes_at)?)?;
+    let nodes = word(table + group * GROUP + GROUP_NODES_AT)?;
+    let mut record = [0u8; NODE];
+    read(nodes + index * NODE, &mut record).then_some(record)
+}
+
+/// `kind` named for a line: the raw handle, its group and node, and the
+/// node's record in hex where it could be read.
+fn kind_text(kind: u32, record: Option<[u8; NODE]>) -> String {
+    let mut text = format!("{kind:#x}");
+    if let Some((group, index)) = node_of(kind) {
+        text.push_str(&format!(" [group {group} node {index:#x}"));
+        if let Some(r) = record {
+            text.push_str(", record ");
+            text.extend(r.iter().map(|b| format!("{b:02x}")));
+        }
+        text.push(']');
+    }
+    text
 }
 
 /// The pool's pages: 64 KiB.
@@ -265,7 +310,7 @@ fn ms(ns: u64) -> u64 {
 /// they lie (the first [`MOST`] are looked at; none where it is not known).
 /// Said at once when none is left: the title's breakpoint follows unless a
 /// context comes back first.
-pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>) {
+pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>, graph: usize) {
     let mut looks = [Look::default(); MOST];
     let seen = contexts.map_or(0, |c| look_at(c, capacity as usize, &mut looks, &read_title));
     let looks = &looks[..seen];
@@ -278,8 +323,9 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>)
     {
         // Not under the lock: the dump suspends every other thread in turn.
         drop(holds);
+        let named = kind_text(held_kind, contexts.and_then(|c| node_record(graph, c.nodes_at, held_kind, &read_title)));
         crate::stall::stacks_now(&format!(
-            "frame batches: context {i} (batch kind {held_kind:#x}) held {} ms, far past a frame (said once a run, #2989)",
+            "frame batches: context {i} (batch kind {named}) held {} ms, far past a frame (said once a run, #2989)",
             ms(ns)
         ));
         holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,15 +336,17 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>)
             .iter()
             .map(|&(i, kind, ns)| {
                 let refs = looks.get(i).map_or(0, |l| l.refs);
-                format!("context {i}: batch kind {kind:#x}, {refs} references open, held {} ms", ms(ns))
+                let named = kind_text(kind, contexts.and_then(|c| node_record(graph, c.nodes_at, kind, &read_title)));
+                format!("context {i}: batch kind {named}, {refs} references open, held {} ms", ms(ns))
             })
             .collect();
         drop(holds);
         tracing::warn!(
             in_use,
             capacity,
-            "frame batches: a batch of kind {kind:#x} begins with every context of the title's pool in use ({}); \
+            "frame batches: a batch of kind {} begins with every context of the title's pool in use ({}); \
              the title breaks (0x80000003 at title+0x8F67E7) unless one comes back first (#2989)",
+            kind_text(kind, contexts.and_then(|c| node_record(graph, c.nodes_at, kind, &read_title))),
             held.join("; ")
         );
     }
@@ -446,7 +494,7 @@ mod tests {
     #[test]
     fn contexts_on_committed_pages_are_read() {
         let storage = fake_pool(3, &[(0, 4, 0x3e), (2, 1, 0x0001_0033)]);
-        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A, nodes_at: 0x1098 };
         let mut out = [Look::default(); MOST];
         assert_eq!(look_at(&c, 3, &mut out, &read_ours), 3);
         assert_eq!(&out[..3], &[Look { refs: 4, kind: 0x3e }, Look::default(), Look { refs: 1, kind: 0x0001_0033 }]);
@@ -465,6 +513,7 @@ mod tests {
             pages: pages.as_ptr() as usize,
             refs_at: 0x964C,
             kind_at: 0x961A,
+            nodes_at: 0x1098,
         };
         let asked = std::cell::RefCell::new(Vec::new());
         let read = |at: usize, out: &mut [u8]| {
@@ -489,7 +538,7 @@ mod tests {
         // SAFETY: a reservation of our own, released below.
         let at = unsafe { VirtualAlloc(std::ptr::null(), 0x20000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert_ne!(at, 0);
-        let c = Contexts { storage: at, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let c = Contexts { storage: at, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A, nodes_at: 0x1098 };
         let mut out = [Look { refs: 9, kind: 9 }; MOST];
         assert_eq!(look_at(&c, 1, &mut out, &read_title), 1);
         assert_eq!(out[0], Look::default());
@@ -500,7 +549,7 @@ mod tests {
     #[test]
     fn a_failed_read_is_no_references() {
         let storage = fake_pool(1, &[(0, 4, 0x3e)]);
-        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A, nodes_at: 0x1098 };
         let mut out = [Look { refs: 9, kind: 9 }; MOST];
         look_at(&c, 1, &mut out, &|_, _| false);
         assert_eq!(out[0], Look::default());
@@ -513,6 +562,36 @@ mod tests {
             long_hold(&[(0, 0x3e, 600 * MS), (1, 0x2002c, 1111 * MS), (2, 0x10, 40 * MS)]),
             Some((1, 0x2002c, 1111 * MS))
         );
+    }
+
+    #[test]
+    fn a_kind_is_a_group_and_a_node_and_its_top_byte_is_not_read() {
+        assert_eq!(node_of(0x0002_002c), Some((2, 0x2c)));
+        assert_eq!(node_of(0x6f02_002c), Some((2, 0x2c)), "the top byte is not part of the handle");
+        assert_eq!(node_of(0x0000_003e), Some((0, 0x3e)));
+        assert_eq!(node_of(0x00ff_0001), None, "a negative group names no node");
+        assert_eq!(node_of(0x0002_f0bf), None, "a negative index names no node");
+    }
+
+    #[test]
+    fn a_node_record_is_found_through_its_group() {
+        // A graph whose node table at +0x1098 has group 2's nodes at `nodes`.
+        let mut nodes = vec![0u8; 0x2d * NODE];
+        nodes[0x2c * NODE..0x2d * NODE].copy_from_slice(&[0xab; NODE]);
+        let mut table = [0u8; 3 * GROUP];
+        table[2 * GROUP + GROUP_NODES_AT..2 * GROUP + GROUP_NODES_AT + 8]
+            .copy_from_slice(&(nodes.as_ptr() as usize).to_le_bytes());
+        let mut graph = vec![0u8; 0x10a0];
+        graph[0x1098..0x10a0].copy_from_slice(&(table.as_ptr() as usize).to_le_bytes());
+        let g = graph.as_ptr() as usize;
+        assert_eq!(node_record(g, 0x1098, 0x2002c, &read_ours), Some([0xab; NODE]));
+        assert_eq!(node_record(g, 0x1098, 0x1002c, &read_ours), None, "group 1 has no nodes here");
+        assert_eq!(node_record(g, 0x1098, 0x2002c, &|_, _| false), None, "a failed read names nothing");
+        assert_eq!(
+            kind_text(0x2002c, Some([0x01; NODE])),
+            format!("0x2002c [group 2 node 0x2c, record {}]", "01".repeat(NODE))
+        );
+        assert_eq!(kind_text(0x6ffff0bf, None), "0x6ffff0bf");
     }
 
     #[test]
