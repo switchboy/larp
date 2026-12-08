@@ -215,6 +215,7 @@ dependencies = [
  "iced-x86",
  "larp-core",
  "larp-game",
+ "larp-gpu",
  "larp-hle",
  "larp-loader",
  "larp-pe",
