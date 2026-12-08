@@ -6,15 +6,98 @@
 //! it go. A batch that finds none free breaks the title (`int3`, exception
 //! 0x80000003 at title+0x8F67E7). On the console the graph never has that
 //! many batches open; here it can, and this says how close each stretch of
-//! play came: how many contexts were in use as each batch began.
+//! play came, and which batches held the contexts and for how long:
+//!
+//! - as each batch begins, how many contexts were in use, and whether it
+//!   took the last free one or found none;
+//! - each context's references still open and its batch's kind (the
+//!   handle the batch was begun with: the job graph's node), seen as each
+//!   batch begins. A context seen held is aged from the first batch that
+//!   saw it held to the first that saw it given back (or that saw another
+//!   kind of batch on it), so an age is short by up to the time between two
+//!   batches (some 25 ms at 40 batches a second). A context that is never
+//!   given back keeps ageing, which tells a lost reference from slow jobs.
 //!
 //! `apps/larp` calls [`began`] from its hook of the taking function, before
 //! the function runs; the frame line's report calls [`line`]. The counts
-//! are the title's own `lock inc`/`lock dec` counter read once per batch, so
-//! two batches beginning at the same moment may each see the other's
-//! context or not: the most is a floor by one at worst.
+//! are the title's own counters read once per batch, so two batches
+//! beginning at the same moment may each see the other's context or not.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+/// The most contexts followed (a pool scaled past it is counted, its
+/// contexts past this not aged).
+pub const MOST: usize = 16;
+
+/// One context as a batch began: references still open, and its batch's
+/// kind (meaningful while references are open).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    pub refs: u32,
+    pub kind: u32,
+}
+
+/// Where the title's pool keeps its contexts (`larp_game::hooks::FrameBatches`).
+#[derive(Debug, Clone, Copy)]
+pub struct Contexts {
+    /// The first context and the size of each.
+    pub storage: usize,
+    pub stride: usize,
+    /// The storage's page counts: a u16 for each 64 KiB page from +2, 0x100
+    /// set while the page is committed; 0 when the storage stays committed.
+    pub pages: usize,
+    /// Offsets in a context of its open references (u32) and its batch's
+    /// kind (u32, unaligned).
+    pub refs_at: usize,
+    pub kind_at: usize,
+}
+
+/// The pool's pages: 64 KiB.
+const PAGE_SHIFT: u32 = 16;
+/// Set in a page's count while the page is committed.
+const COMMITTED: u16 = 0x100;
+
+/// Reads `len` bytes at `at` into `out`; false if they could not be read.
+type Read<'a> = &'a dyn Fn(usize, &mut [u8]) -> bool;
+
+/// The first `count` contexts (at most `out.len()`). A context whose fields
+/// lie on a page the pool has decommitted (a free one) reads as no
+/// references; `read` is asked for nothing there. Returns how many were looked at.
+fn look_at(c: &Contexts, count: usize, out: &mut [Look], read: Read) -> usize {
+    let n = count.min(out.len());
+    let u32_at = |at: usize| {
+        let mut b = [0u8; 4];
+        read(at, &mut b).then(|| u32::from_le_bytes(b))
+    };
+    let committed = |from: usize, to: usize| {
+        c.pages == 0
+            || ((from - c.storage) >> PAGE_SHIFT..=(to - 1 - c.storage) >> PAGE_SHIFT).all(|page| {
+                let mut b = [0u8; 2];
+                read(c.pages + 2 + page * 2, &mut b) && u16::from_le_bytes(b) & COMMITTED != 0
+            })
+    };
+    for (i, look) in out[..n].iter_mut().enumerate() {
+        let context = c.storage + i * c.stride;
+        let (from, to) = (context + c.refs_at.min(c.kind_at), context + c.refs_at.max(c.kind_at) + 4);
+        *look = if committed(from, to)
+            && let Some(refs) = u32_at(context + c.refs_at)
+            && let Some(kind) = u32_at(context + c.kind_at)
+        {
+            Look { refs, kind }
+        } else {
+            Look::default()
+        };
+    }
+    n
+}
+
+/// Reads title memory that may be gone: a fault is a failed read, not a
+/// crash (`crate::safecopy::copy_known`).
+fn read_title(at: usize, out: &mut [u8]) -> bool {
+    crate::safecopy::copy_known(at as *const u8, out.as_mut_ptr(), out.len())
+}
 
 /// What the batches begun since the last line saw.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -89,26 +172,127 @@ impl Tally {
     }
 }
 
-static TALLY: Tally = Tally::new();
+/// The longest hold since the last line: its age in nanoseconds, its
+/// batch's kind, whether the context is still held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Longest {
+    ns: u64,
+    kind: u32,
+    held: bool,
+}
 
-/// A batch of the title's job graph begins: `in_use` of the pool's
-/// `capacity` contexts were taken as it did. Said at once when none is
-/// left: the title's breakpoint follows unless a context comes back first.
-pub fn began(in_use: u32, capacity: u32) {
+/// The contexts seen held: since when (ns) and by which kind of batch.
+struct Holds {
+    since: [Option<(u64, u32)>; MOST],
+    longest: Option<Longest>,
+}
+
+impl Holds {
+    const fn new() -> Self {
+        Self { since: [None; MOST], longest: None }
+    }
+
+    fn keep(&mut self, ns: u64, kind: u32, held: bool) {
+        if self.longest.is_none_or(|l| ns > l.ns) {
+            self.longest = Some(Longest { ns, kind, held });
+        }
+    }
+
+    /// The contexts as a batch began at `now` (ns).
+    fn look(&mut self, now: u64, looks: &[Look]) {
+        for (slot, look) in self.since.iter_mut().zip(looks) {
+            let held = look.refs != 0;
+            let ended = match *slot {
+                Some((since, kind)) if !held || kind != look.kind => Some((now.saturating_sub(since), kind)),
+                _ => None,
+            };
+            if let Some((ns, kind)) = ended {
+                *slot = None;
+                if self.longest.is_none_or(|l| ns > l.ns) {
+                    self.longest = Some(Longest { ns, kind, held: false });
+                }
+            }
+            if held && slot.is_none() {
+                *slot = Some((now, look.kind));
+            }
+        }
+    }
+
+    /// Each context held at `now`: its index, kind and age (ns).
+    fn held(&self, now: u64) -> Vec<(usize, u32, u64)> {
+        self.since
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.map(|(since, kind)| (i, kind, now.saturating_sub(since))))
+            .collect()
+    }
+
+    /// The longest hold since the last call: those given back since, and
+    /// those still held at `now`. Starts again from the ones still held.
+    fn take_longest(&mut self, now: u64) -> Option<Longest> {
+        for (_, kind, ns) in self.held(now) {
+            self.keep(ns, kind, true);
+        }
+        self.longest.take()
+    }
+}
+
+static TALLY: Tally = Tally::new();
+static HOLDS: Mutex<Holds> = Mutex::new(Holds::new());
+
+fn now_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+fn ms(ns: u64) -> u64 {
+    ns / 1_000_000
+}
+
+/// A batch of the title's job graph, of `kind`, begins: `in_use` of the
+/// pool's `capacity` contexts were taken as it did; `contexts` says where
+/// they lie (the first [`MOST`] are looked at; none where it is not known).
+/// Said at once when none is left: the title's breakpoint follows unless a
+/// context comes back first.
+pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>) {
+    let mut looks = [Look::default(); MOST];
+    let seen = contexts.map_or(0, |c| look_at(c, capacity as usize, &mut looks, &read_title));
+    let looks = &looks[..seen];
+    let now = now_ns();
+    let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
+    holds.look(now, looks);
     if TALLY.began(in_use, capacity) {
+        let held: Vec<String> = holds
+            .held(now)
+            .iter()
+            .map(|&(i, kind, ns)| {
+                let refs = looks.get(i).map_or(0, |l| l.refs);
+                format!("context {i}: batch kind {kind:#x}, {refs} references open, held {} ms", ms(ns))
+            })
+            .collect();
+        drop(holds);
         tracing::warn!(
             in_use,
             capacity,
-            "frame batches: a batch begins with every context of the title's pool in use; the title breaks \
-             (0x80000003 at title+0x8F67E7) unless one comes back first (#2989)"
+            "frame batches: a batch of kind {kind:#x} begins with every context of the title's pool in use ({}); \
+             the title breaks (0x80000003 at title+0x8F67E7) unless one comes back first (#2989)",
+            held.join("; ")
         );
     }
 }
 
-fn text(f: &Figures) -> String {
+fn text(f: &Figures, longest: Option<Longest>) -> String {
+    let held = longest.map_or_else(String::new, |l| {
+        format!(
+            "; the longest a context was held {} ms (batch kind {:#x}{})",
+            ms(l.ns),
+            l.kind,
+            if l.held { ", still held" } else { "" }
+        )
+    });
     format!(
         "frame batches: {} begun since the last line, the most contexts in use at once {} of {} ({} since the start); \
-         {} took the last free one, {} found none free",
+         {} took the last free one, {} found none free{held}",
         f.begun, f.most, f.capacity, f.most_ever, f.last_free, f.none_free
     )
 }
@@ -116,13 +300,20 @@ fn text(f: &Figures) -> String {
 /// The report's line, where a batch began since the last.
 pub(crate) fn line() {
     if let Some(figures) = TALLY.take() {
-        tracing::info!("{}", text(&figures));
+        let longest = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest(now_ns());
+        tracing::info!("{}", text(&figures, longest));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    fn looks(held: &[(u32, u32)]) -> Vec<Look> {
+        held.iter().map(|&(refs, kind)| Look { refs, kind }).collect()
+    }
 
     #[test]
     fn counts_the_most_in_use_and_the_last_free_context() {
@@ -165,10 +356,143 @@ mod tests {
     }
 
     #[test]
+    fn a_context_is_aged_from_first_seen_held_to_first_seen_given_back() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(0, 0), (0, 0), (0, 0)]));
+        h.look(10 * MS, &looks(&[(3, 0x3e), (0, 0), (0, 0)]));
+        h.look(40 * MS, &looks(&[(1, 0x3e), (2, 0x33), (0, 0)]));
+        h.look(90 * MS, &looks(&[(0, 0x3e), (2, 0x33), (0, 0)]));
+        assert_eq!(h.held(90 * MS), vec![(1, 0x33, 50 * MS)]);
+        // The 0x3e batch was held 80 ms and given back; the 0x33 one is
+        // held 50 ms so far: the given-back one is the longest.
+        assert_eq!(h.take_longest(90 * MS), Some(Longest { ns: 80 * MS, kind: 0x3e, held: false }));
+    }
+
+    #[test]
+    fn a_context_never_given_back_keeps_ageing_across_lines() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(1, 0x10)]));
+        assert_eq!(h.take_longest(5_000 * MS), Some(Longest { ns: 5_000 * MS, kind: 0x10, held: true }));
+        h.look(7_000 * MS, &looks(&[(1, 0x10)]));
+        assert_eq!(h.take_longest(10_000 * MS), Some(Longest { ns: 10_000 * MS, kind: 0x10, held: true }));
+    }
+
+    #[test]
+    fn another_kind_on_a_context_is_a_new_hold() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(2, 0x3e)]));
+        // Given back and taken by another batch between two looks.
+        h.look(30 * MS, &looks(&[(1, 0x33)]));
+        assert_eq!(h.held(50 * MS), vec![(0, 0x33, 20 * MS)]);
+        assert_eq!(h.take_longest(50 * MS), Some(Longest { ns: 30 * MS, kind: 0x3e, held: false }));
+    }
+
+    #[test]
+    fn a_line_with_no_hold_seen_has_no_longest() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(0, 0), (0, 0), (0, 0)]));
+        assert_eq!(h.take_longest(MS), None);
+    }
+
+    #[test]
+    fn contexts_past_the_followed_ones_are_left_alone() {
+        let mut h = Holds::new();
+        let many: Vec<Look> = (0..MOST as u32 + 4).map(|i| Look { refs: 1, kind: i }).collect();
+        h.look(0, &many);
+        assert_eq!(h.held(MS).len(), MOST);
+    }
+
+    /// A pool in our own memory: `n` contexts of 0x9660 bytes with refs at
+    /// +0x964C and kind at +0x961A, and the page counts `pages`.
+    fn fake_pool(n: usize, held: &[(usize, u32, u32)]) -> Vec<u8> {
+        let mut storage = vec![0u8; n * 0x9660];
+        for &(i, refs, kind) in held {
+            let c = i * 0x9660;
+            storage[c + 0x964C..c + 0x9650].copy_from_slice(&refs.to_le_bytes());
+            storage[c + 0x961A..c + 0x961E].copy_from_slice(&kind.to_le_bytes());
+        }
+        storage
+    }
+
+    fn read_ours(at: usize, out: &mut [u8]) -> bool {
+        // SAFETY: the tests pass addresses inside their own live buffers.
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
+        true
+    }
+
+    #[test]
+    fn contexts_on_committed_pages_are_read() {
+        let storage = fake_pool(3, &[(0, 4, 0x3e), (2, 1, 0x0001_0033)]);
+        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let mut out = [Look::default(); MOST];
+        assert_eq!(look_at(&c, 3, &mut out, &read_ours), 3);
+        assert_eq!(&out[..3], &[Look { refs: 4, kind: 0x3e }, Look::default(), Look { refs: 1, kind: 0x0001_0033 }]);
+    }
+
+    #[test]
+    fn a_context_on_a_decommitted_page_is_not_read() {
+        let storage = fake_pool(3, &[(0, 4, 0x3e), (1, 2, 0x33), (2, 1, 0x10)]);
+        // Context 0's fields (+0x961A..+0x9650) lie on page 0, contexts 1's and
+        // 2's (0x12C7A.., 0x1C2DA..) on page 1. Page 0 is decommitted, page 1
+        // committed with two users. Counts from +2: [lock, page 0, page 1, ...].
+        let pages: Vec<u16> = vec![0, 0x000, 0x102, 0, 0];
+        let c = Contexts {
+            storage: storage.as_ptr() as usize,
+            stride: 0x9660,
+            pages: pages.as_ptr() as usize,
+            refs_at: 0x964C,
+            kind_at: 0x961A,
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let read = |at: usize, out: &mut [u8]| {
+            asked.borrow_mut().push(at);
+            read_ours(at, out)
+        };
+        let mut out = [Look::default(); MOST];
+        look_at(&c, 3, &mut out, &read);
+        assert_eq!(&out[..3], &[Look::default(), Look { refs: 2, kind: 0x33 }, Look { refs: 1, kind: 0x10 }]);
+        let context0 = storage.as_ptr() as usize;
+        assert!(
+            !asked.borrow().iter().any(|&at| (context0..context0 + 0x9660).contains(&at)),
+            "nothing of a context on a decommitted page is read"
+        );
+    }
+
+    /// The crash this guards against (#2989 test build, larp.exe+0x9b410):
+    /// a free context's storage reserved, never committed. Its read fails.
+    #[test]
+    fn a_context_on_reserved_memory_reads_as_none_instead_of_faulting() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // SAFETY: a reservation of our own, released below.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 0x20000, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(at, 0);
+        let c = Contexts { storage: at, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let mut out = [Look { refs: 9, kind: 9 }; MOST];
+        assert_eq!(look_at(&c, 1, &mut out, &read_title), 1);
+        assert_eq!(out[0], Look::default());
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_failed_read_is_no_references() {
+        let storage = fake_pool(1, &[(0, 4, 0x3e)]);
+        let c = Contexts { storage: storage.as_ptr() as usize, stride: 0x9660, pages: 0, refs_at: 0x964C, kind_at: 0x961A };
+        let mut out = [Look { refs: 9, kind: 9 }; MOST];
+        look_at(&c, 1, &mut out, &|_, _| false);
+        assert_eq!(out[0], Look::default());
+    }
+
+    #[test]
     fn the_line_names_every_figure() {
         let f = Figures { begun: 812, most: 3, capacity: 3, last_free: 41, none_free: 0, most_ever: 3 };
         assert_eq!(
-            text(&f),
+            text(&f, Some(Longest { ns: 412 * MS, kind: 0x3e, held: true })),
+            "frame batches: 812 begun since the last line, the most contexts in use at once 3 of 3 (3 since the start); \
+             41 took the last free one, 0 found none free; the longest a context was held 412 ms (batch kind 0x3e, still held)"
+        );
+        assert_eq!(
+            text(&f, None),
             "frame batches: 812 begun since the last line, the most contexts in use at once 3 of 3 (3 since the start); \
              41 took the last free one, 0 found none free"
         );
