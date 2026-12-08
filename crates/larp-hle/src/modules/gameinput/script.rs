@@ -63,6 +63,9 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// Drive towards world (x, y) until within the radius, steering by the
+    /// camera frame generation sees (test builds, #2989).
+    Goto(f32, f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +90,7 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Goto(x, y, r) => write!(f, "goto {x} {y} within {r}"),
         }
     }
 }
@@ -148,6 +152,10 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
+        ["goto", x, y, r] => {
+            let num = |w: &str| w.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("`{w}` is no number"));
+            What::Goto(num(x)?, num(y)?, num(r)?.abs())
+        }
         _ => return Err("not a step (press, down, up, stick, trigger)".into()),
     })
 }
@@ -198,6 +206,9 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// A `goto` under way, and when its position was last said.
+    goto: Option<(f32, f32, f32)>,
+    goto_noted: Option<Instant>,
 }
 
 impl Scripted {
@@ -249,6 +260,7 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+            What::Goto(x, y, r) => self.goto = Some((x, y, r)),
             }
         }
     }
@@ -271,6 +283,61 @@ impl Scripted {
     }
 }
 
+/// The stick and throttle that turn a vehicle at `at`, facing `forward`,
+/// towards (x, y): the stick by the heading error (left positive), full
+/// throttle while facing it within ~70 degrees, half while turning. None
+/// once within `r`.
+fn steer(at: [f32; 3], forward: [f32; 3], (x, y, r): (f32, f32, f32)) -> Option<(f32, f32)> {
+    let (dx, dy) = (x - at[0], y - at[1]);
+    if (dx * dx + dy * dy).sqrt() <= r {
+        return None;
+    }
+    let heading = forward[1].atan2(forward[0]);
+    let mut error = dy.atan2(dx) - heading;
+    while error > std::f32::consts::PI {
+        error -= std::f32::consts::TAU;
+    }
+    while error < -std::f32::consts::PI {
+        error += std::f32::consts::TAU;
+    }
+    // A target to the left (error > 0) is a stick to the left (negative x).
+    let stick = (-error * 1.5).clamp(-1.0, 1.0);
+    Some((stick, if error.abs() < 1.2 { 1.0 } else { 0.5 }))
+}
+
+impl Scripted {
+    /// A `goto` under way: steer by the camera, or end it once there.
+    fn drive(&mut self) {
+        let Some(target) = self.goto else { return };
+        let Some((at, forward)) = larp_gpu::dlssfg::camera_now() else { return };
+        let noted = self.goto_noted.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        match steer(at, forward, target) {
+            Some((stick, throttle)) => {
+                self.sticks[0] = Some((stick, 0.0));
+                self.triggers[1] = Some(throttle);
+                if !noted {
+                    self.goto_noted = Some(Instant::now());
+                    tracing::info!(
+                        "input script: goto ({}, {}): at ({:.1}, {:.1}, {:.1}), {:.0} away, stick {stick:.2}",
+                        target.0,
+                        target.1,
+                        at[0],
+                        at[1],
+                        at[2],
+                        ((target.0 - at[0]).powi(2) + (target.1 - at[1]).powi(2)).sqrt()
+                    );
+                }
+            }
+            None => {
+                tracing::info!("input script: goto ({}, {}) reached at ({:.1}, {:.1})", target.0, target.1, at[0], at[1]);
+                self.goto = None;
+                self.sticks[0] = None;
+                self.triggers[1] = None;
+            }
+        }
+    }
+}
+
 impl Source for Scripted {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
         let host = self.host.pad(slot);
@@ -278,6 +345,7 @@ impl Source for Scripted {
             return host;
         }
         self.advance();
+        self.drive();
         Some(self.over(host.unwrap_or_default()))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
@@ -360,6 +428,8 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                goto: None,
+                goto_noted: None,
             })
         }
         Err((line, e)) => {
@@ -372,6 +442,25 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn goto_steers_towards_the_target_and_stops_within_its_radius() {
+        // Facing +x at the origin: a target straight ahead, to the left (+y), behind.
+        let ahead = steer([0.0, 0.0, 5.0], [1.0, 0.0, 0.0], (100.0, 0.0, 10.0)).expect("far");
+        assert!(ahead.0.abs() < 0.01 && ahead.1 == 1.0);
+        let left = steer([0.0, 0.0, 5.0], [1.0, 0.0, 0.0], (0.0, 100.0, 10.0)).expect("far");
+        assert!(left.0 < -0.9 && left.1 == 0.5, "a target to the left is a stick to the left: {left:?}");
+        let right = steer([0.0, 0.0, 5.0], [1.0, 0.0, 0.0], (10.0, -1.0, 1.0)).expect("far");
+        assert!(right.0 > 0.0 && right.1 == 1.0);
+        assert_eq!(steer([-2350.0, -5520.0, 7.0], [0.0, 1.0, 0.0], (-2355.0, -5519.0, 40.0)), None);
+    }
+
+    #[test]
+    fn goto_is_a_step() {
+        let steps = super::parse("640s goto -2355.5 -5519.2 40\n").expect("the script is read");
+        assert_eq!(steps[0].what, What::Goto(-2355.5, -5519.2, 40.0));
+        assert!(super::parse("1s goto x 1 2\n").is_err());
+    }
 
     struct NoPad;
 
@@ -396,6 +485,8 @@ mod tests {
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            goto: None,
+            goto_noted: None,
         }
     }
 

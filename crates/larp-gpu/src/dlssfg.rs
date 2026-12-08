@@ -994,6 +994,16 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
     m.map(|row| row.map(|v| v as f32))
 }
 
+/// The camera of the last frame frame generation took (test builds' input
+/// script steers by it: `larp_hle` gameinput `goto`): when, where, facing.
+static CAMERA_NOW: std::sync::Mutex<Option<(std::time::Instant, [f32; 3], [f32; 3])>> = std::sync::Mutex::new(None);
+
+/// The camera's world position and forward axis, if a frame gave them in the last second.
+pub fn camera_now() -> Option<([f32; 3], [f32; 3])> {
+    let held = *CAMERA_NOW.lock().unwrap_or_else(|e| e.into_inner());
+    held.filter(|(at, ..)| at.elapsed() < std::time::Duration::from_secs(1)).map(|(_, p, f)| (p, f))
+}
+
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
@@ -2019,6 +2029,10 @@ pub(crate) fn present(
         }
         return aside(p, &NO_CAMERA);
     };
+    {
+        let [_, _, forward, at] = view.axes();
+        *CAMERA_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), at, forward));
+    }
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
