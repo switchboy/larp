@@ -217,88 +217,132 @@ impl Tally {
     }
 }
 
-/// The longest hold since the last line: its age in nanoseconds, its
-/// batch's kind, whether the context is still held.
+/// The longest hold since the last line. A hold is bounded, not timed:
+/// it began at `first` (the start of the batch seen taking the context,
+/// else the first batch start that saw it held) and ended between the last
+/// batch start that saw it held and the first that saw it given back. So
+/// `at_least` runs to the last look that saw it held, which a pause in
+/// batch starts cannot lengthen, and `within` (for one given back) to the
+/// look that saw it given back, which a pause can (#2989: a menu read as
+/// 2.4 s holds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Longest {
-    ns: u64,
+    at_least: u64,
+    /// None: still held at the last look.
+    within: Option<u64>,
     kind: u32,
-    held: bool,
 }
 
-/// The contexts seen held: since when (ns) and by which kind of batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    first: u64,
+    last: u64,
+    kind: u32,
+}
+
+/// The contexts seen held, the longest hold since the last line, and the
+/// holds of contexts whose kind names no node (a context read between two
+/// uses: its kind is then a leftover, not its batch's).
 struct Holds {
-    since: [Option<(u64, u32)>; MOST],
+    since: [Option<Hold>; MOST],
     longest: Option<Longest>,
+    no_node: u64,
 }
 
 impl Holds {
     const fn new() -> Self {
-        Self { since: [None; MOST], longest: None }
+        Self { since: [None; MOST], longest: None, no_node: 0 }
     }
 
-    fn keep(&mut self, ns: u64, kind: u32, held: bool) {
-        if self.longest.is_none_or(|l| ns > l.ns) {
-            self.longest = Some(Longest { ns, kind, held });
+    fn keep(&mut self, l: Longest) {
+        if node_of(l.kind).is_none() {
+            self.no_node += 1;
+        } else if self.longest.is_none_or(|x| l.at_least > x.at_least) {
+            self.longest = Some(l);
         }
     }
 
     /// The contexts as a batch began at `now` (ns).
     fn look(&mut self, now: u64, looks: &[Look]) {
-        for (slot, look) in self.since.iter_mut().zip(looks) {
+        for (i, look) in looks.iter().enumerate().take(MOST) {
             let held = look.refs != 0;
-            let ended = match *slot {
-                Some((since, kind)) if !held || kind != look.kind => Some((now.saturating_sub(since), kind)),
-                _ => None,
-            };
-            if let Some((ns, kind)) = ended {
-                *slot = None;
-                if self.longest.is_none_or(|l| ns > l.ns) {
-                    self.longest = Some(Longest { ns, kind, held: false });
+            match self.since[i] {
+                Some(h) if held && h.kind == look.kind => self.since[i] = Some(Hold { last: now, ..h }),
+                Some(h) => {
+                    self.since[i] = None;
+                    self.keep(Longest {
+                        at_least: h.last.saturating_sub(h.first),
+                        within: Some(now.saturating_sub(h.first)),
+                        kind: h.kind,
+                    });
+                    if held {
+                        self.since[i] = Some(Hold { first: now, last: now, kind: look.kind });
+                    }
                 }
-            }
-            if held && slot.is_none() {
-                *slot = Some((now, look.kind));
+                None if held => self.since[i] = Some(Hold { first: now, last: now, kind: look.kind }),
+                None => {}
             }
         }
     }
 
-    /// Each context held at `now`: its index, kind and age (ns).
-    fn held(&self, now: u64) -> Vec<(usize, u32, u64)> {
+    /// A batch of `kind` that began at `began` has taken its context (the
+    /// contexts as it returned, at `now`): a context first seen held now, by
+    /// that kind, was taken at `began`.
+    fn acquired(&mut self, began: u64, now: u64, kind: u32, looks: &[Look]) {
+        self.look(now, looks);
+        for h in self.since.iter_mut().flatten() {
+            if h.kind == kind && h.first == now {
+                h.first = began;
+            }
+        }
+    }
+
+    /// Each context held at the last look: its index, kind and how long it
+    /// has been held at least (ns).
+    fn held(&self) -> Vec<(usize, u32, u64)> {
         self.since
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.map(|(since, kind)| (i, kind, now.saturating_sub(since))))
+            .filter_map(|(i, h)| h.map(|h| (i, h.kind, h.last.saturating_sub(h.first))))
             .collect()
     }
 
-    /// The longest hold since the last call: those given back since, and
-    /// those still held at `now`. Starts again from the ones still held.
-    fn take_longest(&mut self, now: u64) -> Option<Longest> {
-        for (_, kind, ns) in self.held(now) {
-            self.keep(ns, kind, true);
+    /// The longest hold since the last call, with those still held, and the
+    /// holds whose kind named no node. Starts again from the ones still held.
+    fn take_longest(&mut self) -> (Option<Longest>, u64) {
+        for (_, kind, at_least) in self.held() {
+            self.keep(Longest { at_least, within: None, kind });
         }
-        self.longest.take()
+        (self.longest.take(), std::mem::take(&mut self.no_node))
     }
 }
 
 static TALLY: Tally = Tally::new();
 static HOLDS: Mutex<Holds> = Mutex::new(Holds::new());
+/// The last batch start (ns) and the longest gap between two since the last line.
+static LAST_START: AtomicU64 = AtomicU64::new(0);
+static GAP_MOST: AtomicU64 = AtomicU64::new(0);
 
-/// A hold this long is far past a frame (holds in play are some 50 to 100
-/// ms; the one before the breakpoint in #2989 was 1111 ms): the first in a
-/// run has every thread's stack printed, to show where its jobs wait.
+/// A hold this long is far past a frame (holds in play are some 50 to 150
+/// ms; the one before the breakpoint in #2989 was at least 1111 ms): the
+/// first in a run has every thread's stack printed, to show where its jobs
+/// wait.
 const LONG_HOLD_NS: u64 = 500_000_000;
 static LONG_HOLD_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The first context of `held` (index, kind, age) held past [`LONG_HOLD_NS`].
+/// The context of `held` (index, kind, held at least) held longest past
+/// [`LONG_HOLD_NS`], of a kind that names a node.
 fn long_hold(held: &[(usize, u32, u64)]) -> Option<(usize, u32, u64)> {
-    held.iter().copied().filter(|&(.., ns)| ns >= LONG_HOLD_NS).max_by_key(|&(.., ns)| ns)
+    held.iter()
+        .copied()
+        .filter(|&(_, kind, ns)| ns >= LONG_HOLD_NS && node_of(kind).is_some())
+        .max_by_key(|&(.., ns)| ns)
 }
 
 fn now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    // From 1: 0 is "no batch began yet" for [`LAST_START`].
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
 }
 
 fn ms(ns: u64) -> u64 {
@@ -309,15 +353,19 @@ fn ms(ns: u64) -> u64 {
 /// pool's `capacity` contexts were taken as it did; `contexts` says where
 /// they lie (the first [`MOST`] are looked at; none where it is not known).
 /// Said at once when none is left: the title's breakpoint follows unless a
-/// context comes back first.
-pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>, graph: usize) {
+/// context comes back first. Returns when it began, for [`acquired`].
+pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>, graph: usize) -> u64 {
     let mut looks = [Look::default(); MOST];
     let seen = contexts.map_or(0, |c| look_at(c, capacity as usize, &mut looks, &read_title));
     let looks = &looks[..seen];
     let now = now_ns();
+    let previous = LAST_START.swap(now, Relaxed);
+    if previous != 0 {
+        GAP_MOST.fetch_max(now.saturating_sub(previous), Relaxed);
+    }
     let mut holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     holds.look(now, looks);
-    let long = if LONG_HOLD_SAID.load(Relaxed) { None } else { long_hold(&holds.held(now)) };
+    let long = if LONG_HOLD_SAID.load(Relaxed) { None } else { long_hold(&holds.held()) };
     if let Some((i, held_kind, ns)) = long
         && !LONG_HOLD_SAID.swap(true, Relaxed)
     {
@@ -325,19 +373,19 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>,
         drop(holds);
         let named = kind_text(held_kind, contexts.and_then(|c| node_record(graph, c.nodes_at, held_kind, &read_title)));
         crate::stall::stacks_now(&format!(
-            "frame batches: context {i} (batch kind {named}) held {} ms, far past a frame (said once a run, #2989)",
+            "frame batches: context {i} (batch kind {named}) held at least {} ms, far past a frame (said once a run, #2989)",
             ms(ns)
         ));
         holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     }
     if TALLY.began(in_use, capacity) {
         let held: Vec<String> = holds
-            .held(now)
+            .held()
             .iter()
             .map(|&(i, kind, ns)| {
                 let refs = looks.get(i).map_or(0, |l| l.refs);
                 let named = kind_text(kind, contexts.and_then(|c| node_record(graph, c.nodes_at, kind, &read_title)));
-                format!("context {i}: batch kind {named}, {refs} references open, held {} ms", ms(ns))
+                format!("context {i}: batch kind {named}, {refs} references open, held at least {} ms", ms(ns))
             })
             .collect();
         drop(holds);
@@ -350,29 +398,61 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>,
             held.join("; ")
         );
     }
+    now
 }
 
-fn text(f: &Figures, longest: Option<Longest>) -> String {
-    let held = longest.map_or_else(String::new, |l| {
+/// The batch of `kind` that [`began`] at `began` has taken its context and
+/// returned: the context it took is timed from its start.
+pub fn acquired(began: u64, capacity: u32, kind: u32, contexts: Option<&Contexts>) {
+    let mut looks = [Look::default(); MOST];
+    let seen = contexts.map_or(0, |c| look_at(c, capacity as usize, &mut looks, &read_title));
+    let now = now_ns();
+    HOLDS.lock().unwrap_or_else(|e| e.into_inner()).acquired(began, now, kind, &looks[..seen]);
+}
+
+/// What the line says besides the batch counts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Extra {
+    longest: Option<Longest>,
+    no_node: u64,
+    gap_most: u64,
+    lock_wait_most: u64,
+    lock_waits_long: u64,
+}
+
+fn text(f: &Figures, x: &Extra) -> String {
+    let held = x.longest.map_or_else(String::new, |l| {
         format!(
-            "; the longest a context was held {} ms (batch kind {:#x}{})",
-            ms(l.ns),
+            "; the longest a context was held {} ms (batch kind {:#x}, {})",
+            ms(l.at_least),
             l.kind,
-            if l.held { ", still held" } else { "" }
+            l.within.map_or_else(|| "still held".to_owned(), |w| format!("given back within {} ms", ms(w)))
         )
     });
+    let no_node = if x.no_node == 0 { String::new() } else { format!("; {} holds of contexts whose kind names no node", x.no_node) };
     format!(
         "frame batches: {} begun since the last line, the most contexts in use at once {} of {} ({} since the start); \
-         {} took the last free one, {} found none free{held}",
-        f.begun, f.most, f.capacity, f.most_ever, f.last_free, f.none_free
+         {} took the last free one, {} found none free{held}{no_node}; the longest gap between batch starts {} ms; \
+         the pager lock's longest wait {} ms ({} of 1 ms or more)",
+        f.begun,
+        f.most,
+        f.capacity,
+        f.most_ever,
+        f.last_free,
+        f.none_free,
+        ms(x.gap_most),
+        ms(x.lock_wait_most),
+        x.lock_waits_long
     )
 }
 
 /// The report's line, where a batch began since the last.
 pub(crate) fn line() {
     if let Some(figures) = TALLY.take() {
-        let longest = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest(now_ns());
-        tracing::info!("{}", text(&figures, longest));
+        let (longest, no_node) = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest();
+        let (lock_wait_most, lock_waits_long) = crate::pager::lock_waits();
+        let x = Extra { longest, no_node, gap_most: GAP_MOST.swap(0, Relaxed), lock_wait_most, lock_waits_long };
+        tracing::info!("{}", text(&figures, &x));
     }
 }
 
@@ -427,42 +507,81 @@ mod tests {
     }
 
     #[test]
-    fn a_context_is_aged_from_first_seen_held_to_first_seen_given_back() {
+    fn a_hold_runs_from_first_seen_held_and_is_bounded_by_the_looks_around_its_end() {
         let mut h = Holds::new();
         h.look(0, &looks(&[(0, 0), (0, 0), (0, 0)]));
         h.look(10 * MS, &looks(&[(3, 0x3e), (0, 0), (0, 0)]));
         h.look(40 * MS, &looks(&[(1, 0x3e), (2, 0x33), (0, 0)]));
         h.look(90 * MS, &looks(&[(0, 0x3e), (2, 0x33), (0, 0)]));
-        assert_eq!(h.held(90 * MS), vec![(1, 0x33, 50 * MS)]);
-        // The 0x3e batch was held 80 ms and given back; the 0x33 one is
-        // held 50 ms so far: the given-back one is the longest.
-        assert_eq!(h.take_longest(90 * MS), Some(Longest { ns: 80 * MS, kind: 0x3e, held: false }));
+        assert_eq!(h.held(), vec![(1, 0x33, 50 * MS)]);
+        // 0x3e was seen held from 10 to 40 ms and given back by 90 ms: at
+        // least 30 ms, within 80; 0x33 held at least 50 ms so far, the longest.
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 50 * MS, within: None, kind: 0x33 }), 0));
+    }
+
+    /// #2989 (hederbrian): batch starts paused 2.4 s (a menu) while a context
+    /// was given back. The pause widens only `within`; the dump is not due.
+    #[test]
+    fn a_pause_in_batch_starts_does_not_lengthen_a_hold() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(2, 0x2002c)]));
+        h.look(40 * MS, &looks(&[(1, 0x2002c)]));
+        // No batch for 2.4 s; the next sees it given back.
+        h.look(2_440 * MS, &looks(&[(0, 0x2002c)]));
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 40 * MS, within: Some(2_440 * MS), kind: 0x2002c }), 0));
+        assert_eq!(long_hold(&h.held()), None);
+    }
+
+    #[test]
+    fn a_context_taken_by_the_batch_seen_taking_it_is_timed_from_that_batch() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(0, 0), (0, 0)]));
+        // A batch of 0x30006 began at 5 ms and returned at 9 ms with context 1 held.
+        h.acquired(5 * MS, 9 * MS, 0x30006, &looks(&[(0, 0), (1, 0x30006)]));
+        h.look(60 * MS, &looks(&[(0, 0), (1, 0x30006)]));
+        assert_eq!(h.held(), vec![(1, 0x30006, 55 * MS)]);
+        // One another kind holds is left as first seen.
+        h.acquired(70 * MS, 71 * MS, 0x10, &looks(&[(1, 0x2002c), (1, 0x30006)]));
+        assert_eq!(h.held(), vec![(0, 0x2002c, 0), (1, 0x30006, 66 * MS)]);
     }
 
     #[test]
     fn a_context_never_given_back_keeps_ageing_across_lines() {
         let mut h = Holds::new();
         h.look(0, &looks(&[(1, 0x10)]));
-        assert_eq!(h.take_longest(5_000 * MS), Some(Longest { ns: 5_000 * MS, kind: 0x10, held: true }));
-        h.look(7_000 * MS, &looks(&[(1, 0x10)]));
-        assert_eq!(h.take_longest(10_000 * MS), Some(Longest { ns: 10_000 * MS, kind: 0x10, held: true }));
+        h.look(5_000 * MS, &looks(&[(1, 0x10)]));
+        assert_eq!(h.take_longest().0, Some(Longest { at_least: 5_000 * MS, within: None, kind: 0x10 }));
+        h.look(10_000 * MS, &looks(&[(1, 0x10)]));
+        assert_eq!(h.take_longest().0, Some(Longest { at_least: 10_000 * MS, within: None, kind: 0x10 }));
     }
 
     #[test]
     fn another_kind_on_a_context_is_a_new_hold() {
         let mut h = Holds::new();
         h.look(0, &looks(&[(2, 0x3e)]));
+        h.look(10 * MS, &looks(&[(2, 0x3e)]));
         // Given back and taken by another batch between two looks.
         h.look(30 * MS, &looks(&[(1, 0x33)]));
-        assert_eq!(h.held(50 * MS), vec![(0, 0x33, 20 * MS)]);
-        assert_eq!(h.take_longest(50 * MS), Some(Longest { ns: 30 * MS, kind: 0x3e, held: false }));
+        assert_eq!(h.held(), vec![(0, 0x33, 0)]);
+        assert_eq!(h.take_longest().0, Some(Longest { at_least: 10 * MS, within: Some(30 * MS), kind: 0x3e }));
+    }
+
+    /// #2989: kinds with a negative group are leftovers of a context read
+    /// between uses: counted apart, never the longest, never a dump.
+    #[test]
+    fn a_hold_whose_kind_names_no_node_is_counted_apart() {
+        let mut h = Holds::new();
+        h.look(0, &looks(&[(1, 0x6ffff251), (1, 0x3e)]));
+        h.look(900 * MS, &looks(&[(1, 0x6ffff251), (1, 0x3e)]));
+        assert_eq!(long_hold(&h.held()), Some((1, 0x3e, 900 * MS)));
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 900 * MS, within: None, kind: 0x3e }), 1));
     }
 
     #[test]
     fn a_line_with_no_hold_seen_has_no_longest() {
         let mut h = Holds::new();
         h.look(0, &looks(&[(0, 0), (0, 0), (0, 0)]));
-        assert_eq!(h.take_longest(MS), None);
+        assert_eq!(h.take_longest(), (None, 0));
     }
 
     #[test]
@@ -470,7 +589,7 @@ mod tests {
         let mut h = Holds::new();
         let many: Vec<Look> = (0..MOST as u32 + 4).map(|i| Look { refs: 1, kind: i }).collect();
         h.look(0, &many);
-        assert_eq!(h.held(MS).len(), MOST);
+        assert_eq!(h.held().len(), MOST);
     }
 
     /// A pool in our own memory: `n` contexts of 0x9660 bytes with refs at
@@ -597,15 +716,26 @@ mod tests {
     #[test]
     fn the_line_names_every_figure() {
         let f = Figures { begun: 812, most: 3, capacity: 3, last_free: 41, none_free: 0, most_ever: 3 };
+        let x = Extra {
+            longest: Some(Longest { at_least: 412 * MS, within: None, kind: 0x3e }),
+            no_node: 2,
+            gap_most: 31 * MS,
+            lock_wait_most: 3 * MS,
+            lock_waits_long: 5,
+        };
         assert_eq!(
-            text(&f, Some(Longest { ns: 412 * MS, kind: 0x3e, held: true })),
+            text(&f, &x),
             "frame batches: 812 begun since the last line, the most contexts in use at once 3 of 3 (3 since the start); \
-             41 took the last free one, 0 found none free; the longest a context was held 412 ms (batch kind 0x3e, still held)"
+             41 took the last free one, 0 found none free; the longest a context was held 412 ms (batch kind 0x3e, still held); \
+             2 holds of contexts whose kind names no node; the longest gap between batch starts 31 ms; \
+             the pager lock's longest wait 3 ms (5 of 1 ms or more)"
         );
+        let x = Extra { longest: Some(Longest { at_least: 40 * MS, within: Some(2_440 * MS), kind: 0x2002c }), ..Extra::default() };
         assert_eq!(
-            text(&f, None),
+            text(&f, &x),
             "frame batches: 812 begun since the last line, the most contexts in use at once 3 of 3 (3 since the start); \
-             41 took the last free one, 0 found none free"
+             41 took the last free one, 0 found none free; the longest a context was held 40 ms (batch kind 0x2002c, \
+             given back within 2440 ms); the longest gap between batch starts 0 ms; the pager lock's longest wait 0 ms (0 of 1 ms or more)"
         );
     }
 }

@@ -2292,6 +2292,7 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
     // page counts say committed, and through a read that fails instead of
     // faulting.
     let pool = unsafe { (pointer as *const usize).read_volatile() };
+    let mut taken = None;
     if pool != 0 {
         let counter =
             |at: usize| unsafe { (*(at as *const std::sync::atomic::AtomicU32)).load(Ordering::Relaxed) };
@@ -2305,13 +2306,20 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
             kind_at,
             nodes_at,
         });
+        let capacity = counter(pool + capacity_at);
         // The first argument is the job graph, whose node table names the batch's node.
-        larp_gpu::batches::began(counter(pool + in_use_at), counter(pool + capacity_at), c as u32, contexts.as_ref(), a as usize);
+        let began = larp_gpu::batches::began(counter(pool + in_use_at), capacity, c as u32, contexts.as_ref(), a as usize);
+        taken = Some((began, capacity, contexts));
     }
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(FRAME_BATCH_BEGIN.load(Ordering::Acquire)) };
-    original(a, b, c, d, e)
+    let returned = original(a, b, c, d, e);
+    // The batch has taken its context: timed from its start, not from the next batch's.
+    if let Some((began, capacity, contexts)) = taken {
+        larp_gpu::batches::acquired(began, capacity, c as u32, contexts.as_ref());
+    }
+    returned
 }
 
 /// Detours the title's beginning of a frame batch in the image at `base`,
