@@ -314,9 +314,30 @@ impl Locked {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
         let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let asked = std::time::Instant::now();
         lock(t.lock);
+        lock_waited(asked.elapsed().as_nanos() as u64);
         Locked(t)
     }
+}
+
+/// The longest wait for the title's pager lock since the last look, and
+/// the waits of 1 ms or more ([`lock_waits`]): whether the layer's own
+/// hand-outs and refusals queue on it (#2989).
+static LOCK_WAIT_MOST: AtomicU64 = AtomicU64::new(0);
+static LOCK_WAITS_LONG: AtomicU64 = AtomicU64::new(0);
+
+fn lock_waited(ns: u64) {
+    LOCK_WAIT_MOST.fetch_max(ns, Relaxed);
+    if ns >= 1_000_000 {
+        LOCK_WAITS_LONG.fetch_add(1, Relaxed);
+    }
+}
+
+/// The longest wait for the title's pager lock (ns) and the waits of 1 ms
+/// or more since the last call, which start again from zero.
+pub(crate) fn lock_waits() -> (u64, u64) {
+    (LOCK_WAIT_MOST.swap(0, Relaxed), LOCK_WAITS_LONG.swap(0, Relaxed))
 }
 
 impl Drop for Locked {
