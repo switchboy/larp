@@ -2088,6 +2088,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         pages_at: 0x18,
         refs_at: 0x964C,
         kind_at: 0x961A,
+        nodes_at: 0x1098,
     }),
 }];
 
@@ -2163,6 +2164,12 @@ pub struct FrameBatches {
     /// unaligned: the job graph's node bank and index).
     pub refs_at: usize,
     pub kind_at: usize,
+    /// Offset in the job graph (the taking function's first argument) of its
+    /// node table: 16-byte group records, each with its 36-byte node records
+    /// from the pointer at +8. A batch's kind is the node's handle, the group
+    /// in its third byte (i8) and the index in its low half (i16), as the
+    /// general entry to the taking function splits it (title+0x8F6570).
+    pub nodes_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
