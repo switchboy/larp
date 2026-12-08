@@ -17,7 +17,13 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
 window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
-Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.
+Optional GPU columns need `LARP_CARD_TIMES=1` (detailed per-pipeline marks)
+or `LARP_CARD_TIMES=coarse` (target-grouped, lower-marker-count marks) and a
+matching frame count. Both modes insert GPU timestamps and perturb the work
+they measure; do not compare their absolute frame time or FPS with an
+uninstrumented run. `coarse` omits per-pipeline draw detail and caps each
+list at 255 marks; `1` keeps the detailed breakdown and caps each list at
+4095 marks.
 The logger lists only the heaviest zones. A missing zone stays unknown and
 coverage counts reports containing each metric. Queue waits may overlap.
 
