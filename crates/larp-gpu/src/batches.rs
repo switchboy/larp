@@ -56,12 +56,18 @@ pub struct Contexts {
     pub nodes_at: usize,
 }
 
+/// The most node groups a kind is taken to name. The graph keeps no count
+/// the layer reads; the kinds seen in play are in groups 0, 2 and 3, and a
+/// context read between uses yields bytes such as 0x72 there (#2989).
+const GROUPS_MOST: usize = 16;
+
 /// A batch's kind as the title reads it: the node's group (the third
 /// byte, i8) and index (the low half, i16); the top byte is not used.
-/// None where either is negative, which names no node.
+/// None where either is negative, or the group past [`GROUPS_MOST`]:
+/// no node.
 fn node_of(kind: u32) -> Option<(usize, usize)> {
     let (group, index) = ((kind >> 16) as u8 as i8, kind as u16 as i16);
-    (group >= 0 && index >= 0).then_some((group as usize, index as usize))
+    (group >= 0 && index >= 0 && (group as usize) < GROUPS_MOST).then_some((group as usize, index as usize))
 }
 
 /// A group record's size, where its node records start, and a node record's size.
@@ -247,17 +253,24 @@ struct Holds {
     since: [Option<Hold>; MOST],
     longest: Option<Longest>,
     no_node: u64,
+    /// The longest `within` of the holds given back since the last line.
+    within_most: u64,
 }
 
 impl Holds {
     const fn new() -> Self {
-        Self { since: [None; MOST], longest: None, no_node: 0 }
+        Self { since: [None; MOST], longest: None, no_node: 0, within_most: 0 }
     }
 
     fn keep(&mut self, l: Longest) {
         if node_of(l.kind).is_none() {
             self.no_node += 1;
-        } else if self.longest.is_none_or(|x| l.at_least > x.at_least) {
+            return;
+        }
+        if let Some(within) = l.within {
+            self.within_most = self.within_most.max(within);
+        }
+        if self.longest.is_none_or(|x| l.at_least > x.at_least) {
             self.longest = Some(l);
         }
     }
@@ -309,11 +322,11 @@ impl Holds {
 
     /// The longest hold since the last call, with those still held, and the
     /// holds whose kind named no node. Starts again from the ones still held.
-    fn take_longest(&mut self) -> (Option<Longest>, u64) {
+    fn take_longest(&mut self) -> (Option<Longest>, u64, u64) {
         for (_, kind, at_least) in self.held() {
             self.keep(Longest { at_least, within: None, kind });
         }
-        (self.longest.take(), std::mem::take(&mut self.no_node))
+        (self.longest.take(), std::mem::take(&mut self.no_node), std::mem::take(&mut self.within_most))
     }
 }
 
@@ -415,6 +428,7 @@ pub fn acquired(began: u64, capacity: u32, kind: u32, contexts: Option<&Contexts
 struct Extra {
     longest: Option<Longest>,
     no_node: u64,
+    within_most: u64,
     gap_most: u64,
     lock_wait_most: u64,
     lock_waits_long: u64,
@@ -429,10 +443,15 @@ fn text(f: &Figures, x: &Extra) -> String {
             l.within.map_or_else(|| "still held".to_owned(), |w| format!("given back within {} ms", ms(w)))
         )
     });
+    let within = if x.within_most == 0 {
+        String::new()
+    } else {
+        format!("; the longest a context given back can have been held {} ms", ms(x.within_most))
+    };
     let no_node = if x.no_node == 0 { String::new() } else { format!("; {} holds of contexts whose kind names no node", x.no_node) };
     format!(
         "frame batches: {} begun since the last line, the most contexts in use at once {} of {} ({} since the start); \
-         {} took the last free one, {} found none free{held}{no_node}; the longest gap between batch starts {} ms; \
+         {} took the last free one, {} found none free{held}{within}{no_node}; the longest gap between batch starts {} ms; \
          the pager lock's longest wait {} ms ({} of 1 ms or more)",
         f.begun,
         f.most,
@@ -449,9 +468,9 @@ fn text(f: &Figures, x: &Extra) -> String {
 /// The report's line, where a batch began since the last.
 pub(crate) fn line() {
     if let Some(figures) = TALLY.take() {
-        let (longest, no_node) = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest();
+        let (longest, no_node, within_most) = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest();
         let (lock_wait_most, lock_waits_long) = crate::pager::lock_waits();
-        let x = Extra { longest, no_node, gap_most: GAP_MOST.swap(0, Relaxed), lock_wait_most, lock_waits_long };
+        let x = Extra { longest, no_node, within_most, gap_most: GAP_MOST.swap(0, Relaxed), lock_wait_most, lock_waits_long };
         tracing::info!("{}", text(&figures, &x));
     }
 }
@@ -516,7 +535,8 @@ mod tests {
         assert_eq!(h.held(), vec![(1, 0x33, 50 * MS)]);
         // 0x3e was seen held from 10 to 40 ms and given back by 90 ms: at
         // least 30 ms, within 80; 0x33 held at least 50 ms so far, the longest.
-        assert_eq!(h.take_longest(), (Some(Longest { at_least: 50 * MS, within: None, kind: 0x33 }), 0));
+        // The given-back 0x3e can have been held up to 80 ms: the line's upper figure.
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 50 * MS, within: None, kind: 0x33 }), 0, 80 * MS));
     }
 
     /// #2989 (hederbrian): batch starts paused 2.4 s (a menu) while a context
@@ -528,7 +548,7 @@ mod tests {
         h.look(40 * MS, &looks(&[(1, 0x2002c)]));
         // No batch for 2.4 s; the next sees it given back.
         h.look(2_440 * MS, &looks(&[(0, 0x2002c)]));
-        assert_eq!(h.take_longest(), (Some(Longest { at_least: 40 * MS, within: Some(2_440 * MS), kind: 0x2002c }), 0));
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 40 * MS, within: Some(2_440 * MS), kind: 0x2002c }), 0, 2_440 * MS));
         assert_eq!(long_hold(&h.held()), None);
     }
 
@@ -574,14 +594,14 @@ mod tests {
         h.look(0, &looks(&[(1, 0x6ffff251), (1, 0x3e)]));
         h.look(900 * MS, &looks(&[(1, 0x6ffff251), (1, 0x3e)]));
         assert_eq!(long_hold(&h.held()), Some((1, 0x3e, 900 * MS)));
-        assert_eq!(h.take_longest(), (Some(Longest { at_least: 900 * MS, within: None, kind: 0x3e }), 1));
+        assert_eq!(h.take_longest(), (Some(Longest { at_least: 900 * MS, within: None, kind: 0x3e }), 1, 0));
     }
 
     #[test]
     fn a_line_with_no_hold_seen_has_no_longest() {
         let mut h = Holds::new();
         h.look(0, &looks(&[(0, 0), (0, 0), (0, 0)]));
-        assert_eq!(h.take_longest(), (None, 0));
+        assert_eq!(h.take_longest(), (None, 0, 0));
     }
 
     #[test]
@@ -690,6 +710,8 @@ mod tests {
         assert_eq!(node_of(0x0000_003e), Some((0, 0x3e)));
         assert_eq!(node_of(0x00ff_0001), None, "a negative group names no node");
         assert_eq!(node_of(0x0002_f0bf), None, "a negative index names no node");
+        assert_eq!(node_of(0xff72_4214), None, "group 0x72: past the groups a kind names (#2989, round 5)");
+        assert_eq!(node_of(0x000f_0001), Some((15, 1)), "the last group taken");
     }
 
     #[test]
@@ -719,6 +741,7 @@ mod tests {
         let x = Extra {
             longest: Some(Longest { at_least: 412 * MS, within: None, kind: 0x3e }),
             no_node: 2,
+            within_most: 96 * MS,
             gap_most: 31 * MS,
             lock_wait_most: 3 * MS,
             lock_waits_long: 5,
@@ -727,6 +750,7 @@ mod tests {
             text(&f, &x),
             "frame batches: 812 begun since the last line, the most contexts in use at once 3 of 3 (3 since the start); \
              41 took the last free one, 0 found none free; the longest a context was held 412 ms (batch kind 0x3e, still held); \
+             the longest a context given back can have been held 96 ms; \
              2 holds of contexts whose kind names no node; the longest gap between batch starts 31 ms; \
              the pager lock's longest wait 3 ms (5 of 1 ms or more)"
         );
