@@ -313,7 +313,8 @@ impl Scripted {
         let noted = self.goto_noted.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
         match steer(at, forward, target) {
             Some((stick, throttle)) => {
-                self.sticks[0] = Some((stick, 0.0));
+                // Forward as well: on foot the stick's x alone only turns the player.
+                self.sticks[0] = Some((stick, 1.0));
                 self.triggers[1] = Some(throttle);
                 if !noted {
                     self.goto_noted = Some(Instant::now());

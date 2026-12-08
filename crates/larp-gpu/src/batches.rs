@@ -67,7 +67,8 @@ const GROUPS_MOST: usize = 16;
 /// no node.
 fn node_of(kind: u32) -> Option<(usize, usize)> {
     let (group, index) = ((kind >> 16) as u8 as i8, kind as u16 as i16);
-    (group >= 0 && index >= 0 && (group as usize) < GROUPS_MOST).then_some((group as usize, index as usize))
+    // 0 is what an unwritten field reads: a context read before its batch wrote it.
+    (kind != 0 && group >= 0 && index >= 0 && (group as usize) < GROUPS_MOST).then_some((group as usize, index as usize))
 }
 
 /// A group record's size, where its node records start, and a node record's size.
@@ -780,6 +781,7 @@ mod tests {
         assert_eq!(node_of(0x0002_f0bf), None, "a negative index names no node");
         assert_eq!(node_of(0xff72_4214), None, "group 0x72: past the groups a kind names (#2989, round 5)");
         assert_eq!(node_of(0x000f_0001), Some((15, 1)), "the last group taken");
+        assert_eq!(node_of(0), None, "an unwritten kind names no node");
     }
 
     #[test]
