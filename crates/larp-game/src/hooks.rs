@@ -2083,6 +2083,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         pool: 0x99A_AD38,
         capacity_at: 0x0C,
         in_use_at: 0x10,
+        storage_at: 0x00,
+        stride_at: 0x08,
+        pages_at: 0x18,
+        refs_at: 0x964C,
+        kind_at: 0x961A,
     }),
 }];
 
@@ -2142,6 +2147,22 @@ pub struct FrameBatches {
     /// `lock inc` and `lock dec`).
     pub capacity_at: usize,
     pub in_use_at: usize,
+    /// Offsets in the pool of its contexts' storage (a pointer; the
+    /// contexts lie one after another) and of their size (u32).
+    pub storage_at: usize,
+    pub stride_at: usize,
+    /// Offset in the pool of its storage's page counts (a pointer; 0 when
+    /// the storage stays committed): a u16 for each 64 KiB page from +2,
+    /// 0x100 set while the page is committed and the low byte its users.
+    /// A context given back has its pages decommitted once nothing else
+    /// uses them, so a free context is read only where they are committed.
+    pub pages_at: usize,
+    /// Offsets in a context of the references still open on it (u32: one
+    /// for the batch's beginning, one for each job; 0 once given back) and
+    /// of the batch's kind, the handle its beginning was passed (u32,
+    /// unaligned: the job graph's node bank and index).
+    pub refs_at: usize,
+    pub kind_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

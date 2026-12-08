@@ -2491,24 +2491,41 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 
 /// The function that begins a frame batch, as it was (`frame_batches`).
 static FRAME_BATCH_BEGIN: AtomicUsize = AtomicUsize::new(0);
-/// The pointer to the title's pool of batch contexts, and the offsets in it
-/// of its capacity and of the contexts in use.
-static FRAME_BATCH_POOL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// The pointer to the title's pool of batch contexts, the offsets in it of
+/// its capacity, the contexts in use, their storage, their size and their
+/// pages' counts, and the offsets in a context of its open references and
+/// its batch's kind.
+static FRAME_BATCH_POOL: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 
 /// In place of the title's beginning of a frame batch: four register
-/// arguments and a fifth on the stack (the function reads nothing above
-/// it), `rax` passed back. The pool's counters are read first, then the
-/// function runs as it was.
+/// arguments (the third the batch's kind) and a fifth on the stack (the
+/// function reads nothing above it), `rax` passed back. The pool and its
+/// contexts are read first, then the function runs as it was.
 extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
-    let [pointer, capacity_at, in_use_at] = FRAME_BATCH_POOL.each_ref().map(|at| at.load(Ordering::Acquire));
+    let [pointer, capacity_at, in_use_at, storage_at, stride_at, pages_at, refs_at, kind_at] =
+        FRAME_BATCH_POOL.each_ref().map(|at| at.load(Ordering::Acquire));
     // SAFETY: `pointer` lies in the image; the title made the pool before its
     // job graph began a batch (the function itself reads the pool without a
-    // check). The counters are aligned u32s that the title changes with locked
-    // instructions, read here as atomics.
+    // check). Only the pool object is read here, which stays committed; its
+    // counters are aligned u32s the title changes with locked instructions,
+    // read as atomics. The contexts' storage is decommitted page by page as
+    // they are given back: `larp_gpu::batches` reads it only where the pool's
+    // page counts say committed, and through a read that fails instead of
+    // faulting.
     let pool = unsafe { (pointer as *const usize).read_volatile() };
     if pool != 0 {
-        let read = |at: usize| unsafe { (*((pool + at) as *const std::sync::atomic::AtomicU32)).load(Ordering::Relaxed) };
-        larp_gpu::batches::began(read(in_use_at), read(capacity_at));
+        let counter =
+            |at: usize| unsafe { (*(at as *const std::sync::atomic::AtomicU32)).load(Ordering::Relaxed) };
+        let word = |at: usize| unsafe { (at as *const usize).read_volatile() };
+        let (storage, stride) = (word(pool + storage_at), counter(pool + stride_at) as usize);
+        let contexts = (storage != 0 && stride != 0).then(|| larp_gpu::batches::Contexts {
+            storage,
+            stride,
+            pages: word(pool + pages_at),
+            refs_at,
+            kind_at,
+        });
+        larp_gpu::batches::began(counter(pool + in_use_at), counter(pool + capacity_at), c as u32, contexts.as_ref());
     }
     // SAFETY: the function as it was, with its arguments.
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
@@ -2525,7 +2542,8 @@ pub fn frame_batches(blake3_hex: &str, base: usize) {
         tracing::debug!("hook: none for this build (frame batches): their pool is not counted");
         return;
     };
-    for (slot, value) in FRAME_BATCH_POOL.iter().zip([base + b.pool, b.capacity_at, b.in_use_at]) {
+    let values = [base + b.pool, b.capacity_at, b.in_use_at, b.storage_at, b.stride_at, b.pages_at, b.refs_at, b.kind_at];
+    for (slot, value) in FRAME_BATCH_POOL.iter().zip(values) {
         slot.store(value, Ordering::Release);
     }
     let f = &b.begin;
