@@ -144,6 +144,41 @@ fn look_at(c: &Contexts, count: usize, out: &mut [Look], read: Read) -> usize {
     n
 }
 
+/// Context `i`'s bytes in 64-byte rows (offset, bytes), the rows that are
+/// all zero or could not be read left out: its job records, to see which job
+/// a batch held far past a frame waits on (#2989). Pages the pool has
+/// decommitted are not read.
+fn context_rows(c: &Contexts, i: usize, read: Read) -> Vec<(usize, Vec<u8>)> {
+    const ROW: usize = 64;
+    let base = c.storage + i * c.stride;
+    let committed = |at: usize| {
+        c.pages == 0 || {
+            let mut b = [0u8; 2];
+            read(c.pages + 2 + ((at - c.storage) >> PAGE_SHIFT) * 2, &mut b) && u16::from_le_bytes(b) & COMMITTED != 0
+        }
+    };
+    let mut rows = Vec::new();
+    for off in (0..c.stride).step_by(ROW) {
+        let len = ROW.min(c.stride - off);
+        let at = base + off;
+        if !committed(at) || !committed(at + len - 1) {
+            continue;
+        }
+        let mut row = vec![0u8; len];
+        if read(at, &mut row) && row.iter().any(|&b| b != 0) {
+            rows.push((off, row));
+        }
+    }
+    rows
+}
+
+fn rows_text(rows: &[(usize, Vec<u8>)]) -> String {
+    rows.iter()
+        .map(|(off, row)| format!("+{off:#06x}: {}", row.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Reads title memory that may be gone: a fault is a failed read, not a
 /// crash (`crate::safecopy::copy_known`).
 fn read_title(at: usize, out: &mut [u8]) -> bool {
@@ -389,6 +424,15 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>,
             "frame batches: context {i} (batch kind {named}) held at least {} ms, far past a frame (said once a run, #2989)",
             ms(ns)
         ));
+        if let Some(c) = contexts {
+            let rows = context_rows(c, i, &read_title);
+            tracing::warn!(
+                "frame batches: context {i}'s bytes at {:#x}, {} of its 64-byte rows not zero (said once a run, #2989):\n{}",
+                c.storage + i * c.stride,
+                rows.len(),
+                rows_text(&rows)
+            );
+        }
         holds = HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     }
     if TALLY.began(in_use, capacity) {
@@ -683,6 +727,30 @@ mod tests {
         assert_eq!(out[0], Look::default());
         // SAFETY: the reservation made above.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_context_dump_leaves_out_zero_rows_and_decommitted_pages() {
+        let mut storage = fake_pool(2, &[(1, 3, 0x2004b)]);
+        storage[0x9660 + 0x40] = 0x7f;
+        let pages: Vec<u16> = vec![0, 0x000, 0x101, 0, 0];
+        let c = Contexts {
+            storage: storage.as_ptr() as usize,
+            stride: 0x9660,
+            pages: pages.as_ptr() as usize,
+            refs_at: 0x964C,
+            kind_at: 0x961A,
+            nodes_at: 0x1098,
+        };
+        // Context 1 starts on page 0 (decommitted here) and runs into page 1.
+        let rows = context_rows(&c, 1, &read_ours);
+        let offs: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        assert!(!offs.contains(&0x40), "a row on a decommitted page is not read");
+        assert!(offs.contains(&0x9600) && offs.contains(&0x9640), "the kind's and the references' rows are");
+        assert!(rows.iter().all(|(_, r)| r.iter().any(|&b| b != 0)), "no row of zeros");
+        assert!(rows_text(&rows[..1]).starts_with("+0x9600: "));
+        let c = Contexts { pages: 0, ..c };
+        assert!(context_rows(&c, 1, &read_ours).iter().any(|r| r.0 == 0x40), "with no page counts every row is read");
     }
 
     #[test]
