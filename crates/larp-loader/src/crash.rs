@@ -154,7 +154,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     let limit = *gpr(context, pass.limit);
                     let base = gpr(context, pass.base);
                     *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1) * 64)
+                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
                     } else {
                         base.wrapping_add(64)
                     };
@@ -347,9 +347,18 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    // SAFETY: the system passed a non-null exception record above.
+    if unsafe { (*pointers.ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -427,57 +436,128 @@ const CPP_MAGIC: usize = 0x1993_0520;
 ///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
+unsafe fn thrown(p: &[usize]) -> Option<String> {
+    if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
+        return None;
+    }
+
+    // A corrupted count must not make the crash handler walk an unbounded
+    // array while the process is already failing.
+    const MAX_CATCHABLE_TYPES: usize = 64;
+    let rva = |at: usize| -> Option<usize> {
+        if at == 0 {
+            return None;
+        }
+        let value = unsafe { (at as *const u32).read_unaligned() } as usize;
+        (value != 0).then_some(value)
+    };
+
+    // SAFETY: for a live MSVC throw, ThrowInfo + 12 holds the catchable-type
+    // array RVA relative to the image base in p[3].
+    let types = p[3].checked_add(rva(p[2].checked_add(12)?)?)?;
+    let count = unsafe { (types as *const u32).read_unaligned() } as usize;
+    if count == 0 || count > MAX_CATCHABLE_TYPES {
+        return None;
+    }
+
+    let name = |i: usize| -> Option<String> {
+        let entry = types.checked_add(4usize.checked_add(i.checked_mul(4)?)?)?;
+        let catchable = p[3].checked_add(rva(entry)?)?;
+        let descriptor = p[3].checked_add(rva(catchable.checked_add(4)?)?)?;
+        let at = descriptor.checked_add(16)?;
+        // SAFETY: a live catchable type points to its TypeDescriptor; the
+        // decorated name begins after the two pointer-sized header fields.
+        Some(unsafe {
+            std::ffi::CStr::from_ptr(at as *const std::ffi::c_char)
                 .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
+                .into_owned()
+        })
+    };
+
+    // Do not read the first entry until the array's count has been checked.
+    let first = name(0)?;
+    let value = match first.as_str() {
+        // int, unsigned, long (HRESULT), unsigned long
+        ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
+            let value = unsafe { (p[1] as *const u32).read_unaligned() };
+            format!(" = {value:#010x}")
+        }
+        // std::exception keeps its message after the table pointer.
+        _ if (0..count).any(|i| name(i).as_deref() == Some(".?AVexception@std@@")) => {
+            if p[1] == 0 {
+                String::new()
+            } else {
+                let at = p[1].checked_add(std::mem::size_of::<usize>())?;
+                // SAFETY: the object is a live std::exception; its message
+                // pointer follows the vtable pointer.
+                let message = unsafe { (at as *const *const std::ffi::c_char).read_unaligned() };
                 if message.is_null() {
                     String::new()
                 } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
+                    format!(": {}", unsafe {
+                        std::ffi::CStr::from_ptr(message).to_string_lossy()
+                    })
                 }
             }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+        }
+        _ => String::new(),
+    };
+    Some(format!("{first}{value}"))
+}
+
+fn access_violation_detail(
+    record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
+) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
     }
+
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    if info.is_null() {
+        let text = format!("larp: {what}: null exception pointers\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        let text = format!("larp: {what}: exception record or context is null\n");
+        eprint!("{text}");
+        if to_file {
+            append_to_log(&text);
+        }
+        return;
+    }
+    // SAFETY: both pointers were checked above and come from the system.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &*pointers.ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        access_violation_detail(record)
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        // SAFETY: the exception record has the four parameters required for an MSVC throw.
+        match unsafe { thrown(&p) } {
+            Some(thrown) => format!(" (C++ {thrown} thrown)"),
+            None => " (C++ exception metadata unavailable)".into(),
+        }
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
         // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
         format!(" (code {})", unsafe { instruction_bytes(at) })
@@ -544,12 +624,108 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             }
         }
     }
+    // An access violation nobody handled: the faulting instruction (which
+    // register it read through, without the reporter's disassembler) and
+    // the memory the registers point at. A field of ours that was written
+    // over (#3345: a vector's pointer and length) is told from a wild
+    // pointer by the words beside it, which also show how wide the write
+    // was. After the frames: a fault here loses none of them.
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        if readable(at, 1) {
+            // SAFETY: the instruction's page is readable, checked above.
+            line(format!("  code {}", unsafe { instruction_bytes(at) }));
+        }
+        let registers = [
+            ("rax", context.Rax),
+            ("rbx", context.Rbx),
+            ("rcx", context.Rcx),
+            ("rdx", context.Rdx),
+            ("rsi", context.Rsi),
+            ("rdi", context.Rdi),
+            ("r8", context.R8),
+            ("r9", context.R9),
+            ("r10", context.R10),
+            ("r11", context.R11),
+            ("r12", context.R12),
+            ("r13", context.R13),
+            ("r14", context.R14),
+            ("r15", context.R15),
+        ];
+        let mut shown: Vec<usize> = Vec::new();
+        for (name, value) in registers {
+            let value = value as usize;
+            // (Registers that hold the same pointer, or one a few fields
+            // on, are shown once.)
+            if shown.iter().any(|s| value.abs_diff(*s) < WORDS_BEFORE * 8) {
+                continue;
+            }
+            if let Some(words) = words_near(value) {
+                shown.push(value);
+                line(format!("  {name} -> {words}"));
+            }
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
     }
+}
+
+/// Words listed below and in all around a register's value ([`words_near`]).
+const WORDS_BEFORE: usize = 4;
+const WORDS_NEAR: usize = 16;
+
+/// Whether `len` bytes at `address` are committed memory that reads do not
+/// fault on (no guard page, some access), by the address space's
+/// bookkeeping: nothing at `address` is read.
+fn readable(address: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the address space's bookkeeping, not `at` itself.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
+            || info.Protect & 0xff == 0
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    true
+}
+
+/// The [`WORDS_NEAR`] 8-byte words around `address`, from [`WORDS_BEFORE`]
+/// words below it (the address taken down to a word), as hex after the
+/// address of the first: for a register of a crash report. None for a value
+/// that is no pointer to data (a small number, memory that is not there or
+/// not readable, an image's pages: code and constants say nothing here).
+fn words_near(address: usize) -> Option<String> {
+    let start = (address & !7).checked_sub(WORDS_BEFORE * 8)?;
+    if start < 0x1_0000 || !readable(start, WORDS_NEAR * 8) || module_of(address).is_some() {
+        return None;
+    }
+    let mut words = Vec::with_capacity(WORDS_NEAR);
+    for i in 0..WORDS_NEAR {
+        // SAFETY: the words are readable memory, checked above.
+        let word = unsafe { ((start + i * 8) as *const u64).read_volatile() };
+        words.push(format!("{word:x}"));
+    }
+    Some(format!("{start:#x}: {}", words.join(" ")))
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting
@@ -814,5 +990,217 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C, align(8))]
+    struct ThrowStorage([u8; 128]);
+
+    fn put_u32(storage: &mut ThrowStorage, offset: usize, value: u32) {
+        // SAFETY: callers use offsets within the 128-byte test buffer.
+        unsafe {
+            storage
+                .0
+                .as_mut_ptr()
+                .add(offset)
+                .cast::<u32>()
+                .write_unaligned(value);
+        }
+    }
+
+    #[test]
+    fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
+        let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
+        let at = words.as_ptr() as usize + 8 * 8;
+        // From four words below, sixteen words; an address inside a word
+        // is taken down to it.
+        let want: Vec<String> = words[4..20].iter().map(|w| format!("{w:x}")).collect();
+        let want = format!("{:#x}: {}", at - 32, want.join(" "));
+        assert_eq!(words_near(at).as_deref(), Some(want.as_str()));
+        assert_eq!(words_near(at + 3).as_deref(), Some(want.as_str()));
+        // A vector's pointer and length written over, as in #3345: the
+        // zero and the all-ones stand beside their neighbours.
+        let spoiled = [7u64, 0x40, 0, u64::MAX, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let listed = words_near(spoiled.as_ptr() as usize + 4 * 8).unwrap();
+        assert!(listed.contains(": 7 40 0 ffffffffffffffff 9 0 "), "{listed}");
+        // Not pointers to data: small numbers, an address with nothing
+        // mapped, the top of the address space, code.
+        for number in [0usize, 4, 0x5f, 0x17ed, usize::MAX - 3, usize::MAX] {
+            assert_eq!(words_near(number), None, "{number:#x}");
+        }
+        assert_eq!(words_near(words_near as fn(usize) -> Option<String> as usize), None);
+    }
+
+    #[test]
+    fn readable_is_false_for_memory_that_is_not_there() {
+        let word = 5u64;
+        assert!(readable(std::ptr::from_ref(&word) as usize, 8));
+        assert!(!readable(0, 1));
+        assert!(!readable(usize::MAX - 7, 16));
+        // SAFETY: reserves (does not commit) a page, released below.
+        let reserved = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                windows_sys::Win32::System::Memory::MEM_RESERVE,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(reserved, 0);
+        assert!(!readable(reserved, 8));
+        assert_eq!(words_near(reserved + 0x100), None);
+        // SAFETY: the reservation made above.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                reserved as *mut _,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            )
+        };
+    }
+
+    #[test]
+    fn access_violation_without_two_parameters_has_no_memory_detail() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        for count in [0, 1] {
+            record.NumberParameters = count;
+            assert_eq!(
+                access_violation_detail(&record),
+                format!(" (access violation details unavailable: {count} exception parameter(s))")
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_rejects_null_throw_metadata() {
+        let parameters = [CPP_MAGIC, 0, 0, 0];
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_rejects_empty_catchable_type_array() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 0); // Empty catchable type array.
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(unsafe { thrown(&parameters) }, None);
+    }
+
+    #[test]
+    fn thrown_handles_null_std_exception_object() {
+        let mut storage = ThrowStorage([0; 128]);
+        let base = storage.0.as_mut_ptr() as usize;
+        put_u32(&mut storage, 12, 32); // ThrowInfo::pCatchableTypeArray RVA.
+        put_u32(&mut storage, 32, 1); // One catchable type.
+        put_u32(&mut storage, 36, 48); // CatchableType RVA.
+        put_u32(&mut storage, 52, 64); // TypeDescriptor RVA.
+        let name = b".?AVexception@std@@\0";
+        // SAFETY: the name and its NUL terminator fit in the test buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                storage.0.as_mut_ptr().add(80),
+                name.len(),
+            );
+        }
+        let parameters = [CPP_MAGIC, 0, base, base];
+
+        assert_eq!(
+            unsafe { thrown(&parameters) },
+            Some(".?AVexception@std@@".into())
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_null_exception_pointers() {
+        assert_eq!(
+            unsafe { handler(std::ptr::null_mut()) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod handler_record_tests {
+    use super::*;
+
+    #[test]
+    fn handler_ignores_missing_record_or_context() {
+        let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD =
+            // SAFETY: EXCEPTION_RECORD is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+        let mut context: CONTEXT =
+            // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+            unsafe { std::mem::zeroed() };
+
+        let mut pointers = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+
+        pointers.ExceptionRecord = std::ptr::null_mut();
+        pointers.ContextRecord = &mut context;
+        assert_eq!(
+            unsafe { handler(&mut pointers) },
+            EXCEPTION_CONTINUE_SEARCH
+        );
+    }
+}
+
+#[cfg(test)]
+mod clwb_loop_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+
+    #[repr(align(32))]
+    struct AlignedCode([u8; 32]);
+
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
+        let mut code = AlignedCode([0u8; 32]);
+        let loop_bytes = [
+            0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
+        ];
+        code.0[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+
+        let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+        ctx.0.Rip = code.0.as_ptr() as u64;
+        ctx.0.Rax = 0;
+        ctx.0.Rdx = u64::MAX - 63;
+
+        let mut ptrs = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut ctx.0,
+        };
+
+        assert!(unsafe { emulate_amd_only(&mut ptrs) });
+        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
+        assert_eq!(ctx.0.Rax, 0);
     }
 }

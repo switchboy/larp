@@ -25,16 +25,18 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
-    input_with_keys, is_open,
+    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+    input_with_state, is_open,
 };
+#[cfg(test)]
+pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -95,9 +97,6 @@ impl Opt {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
-            None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
-                "default (0)".to_owned()
-            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -118,9 +117,6 @@ impl Opt {
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
-            }
-            None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
-                format!("{} (0)", larp_core::i18n::text("menu.value.default"))
             }
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
@@ -163,6 +159,20 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// nothing asked): the title's LOD start-up stores 1.0 over it and a
+/// subsystem init 0.0, and its per-frame consumer divides by it, so
+/// [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -170,38 +180,13 @@ pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
 
-/// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
-fn keep_game_taa() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
-    })
-}
-
-fn effective_block_value(
-    key: &str,
-    explicit: Option<f64>,
-    external_upscaler_active: bool,
-    keep_taa: bool,
-) -> Option<f64> {
-    if explicit.is_some() {
-        return explicit;
-    }
-    if key == "taa" && external_upscaler_active && !keep_taa {
-        return Some(0.0);
-    }
-    None
-}
-
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_menu_open_for_test(open: bool) {
+    set_menu_open(open);
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -261,11 +246,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        // One of the option's own values, by its text (as `settings.ini`
+        // takes it), or a part of the output's size.
+        Target::UpscalerScale => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .map(|c| c.value)
+                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -273,7 +263,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
         // One of the option's own values, by its text, or its number; off
-        // also leaves the title's upscaler unhooked
+        // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
@@ -367,8 +357,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
-            const LANG_TAGS: [&str; 9] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -430,9 +420,23 @@ fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }
 
+/// A settings file's text, decoded as `controls.ini` is
+/// (`mouse::decode_controls`): UTF-16 by its byte order mark, else UTF-8
+/// with any byte that is not (a code page's accented letter in a comment)
+/// replaced, and without a leading byte order mark. Read as strict UTF-8,
+/// such a file was refused whole: none of its values was used, and the
+/// menu's next change wrote it anew from what it had, nothing.
+fn read_text(path: &Path) -> std::io::Result<String> {
+    let text = crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);
+    Ok(match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    })
+}
+
 /// The menu's own file as key and value.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
+    let text = read_text(&menu_path(settings)).unwrap_or_default();
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once('=')?;
@@ -455,8 +459,18 @@ pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines
 /// settings file at `settings`, as written (its last line); none without
 /// the file or the key.
 pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(settings).ok()?;
-    layer_value_in(&text, key)
+    let text = read_text(settings).ok()?;
+    // A value with a replaced byte (a folder named in a code page) names
+    // no folder that is there: as if the key were not written.
+    let value = layer_value_in(&text, key)?;
+    if value.contains('\u{FFFD}') {
+        tracing::warn!(
+            "settings: {} `{key}` has a byte that is not text in UTF-8 or UTF-16, so it is not used",
+            settings.display()
+        );
+        return None;
+    }
+    Some(value)
 }
 
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
@@ -472,7 +486,7 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value_in};
+    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -485,6 +499,44 @@ mod layer_tests {
         let text = "pipeline_cache_dir = D:\\a\npipeline_cache_dir = default\n";
         assert_eq!(layer_value_in(text, "pipeline_cache_dir").as_deref(), Some("default"));
         assert_eq!(layer_value_in("[picture]\n", "pipeline_cache_dir"), None);
+    }
+
+    /// A settings file saved as UTF-16 (PowerShell 5's `>` and `Out-File`,
+    /// Notepad's "Unicode") or with one code-page byte (an accented comment
+    /// saved as ANSI) is read, as `controls.ini` is; a value with a byte
+    /// that is not UTF-8 is taken as not written.
+    #[test]
+    fn a_settings_file_that_is_not_utf8_is_read() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let settings = dir.join("settings.ini");
+        let utf16 = |text: &str| {
+            let mut bytes = vec![0xFF, 0xFE];
+            bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        };
+
+        let text = "keep_graphics_pipelines = 0\r\npipeline_cache_dir = D:\\cache\r\n";
+        std::fs::write(&settings, utf16(text)).unwrap();
+        let from_utf16 = (
+            layer_value(&settings, "keep_graphics_pipelines"),
+            layer_value(&settings, "pipeline_cache_dir"),
+        );
+
+        std::fs::write(&settings, b"; r\xE9glages\npipeline_cache_dir = D:\\cache\n").unwrap();
+        let beside_a_code_page_comment = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(&settings, b"pipeline_cache_dir = D:\\cach\xE9\n").unwrap();
+        let a_code_page_path = layer_value(&settings, "pipeline_cache_dir");
+
+        std::fs::write(dir.join("menu_style.ini"), utf16("console = series-s\n")).unwrap();
+        let menu = menu_value(&settings, "console");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_utf16, (Some("0".to_owned()), Some(r"D:\cache".to_owned())));
+        assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
+        assert_eq!(a_code_page_path, None);
+        assert_eq!(menu.as_deref(), Some("series-s"));
     }
 
     #[test]
@@ -546,7 +598,7 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
@@ -570,6 +622,17 @@ pub fn load(path: PathBuf) {
             String::new()
         }
     };
+    // Read lossily: a menu change saves the file as UTF-8, and such a byte
+    // stays U+FFFD from then on, so say where it is while it can be fixed.
+    for (i, line) in text.lines().enumerate() {
+        if line.contains('\u{FFFD}') {
+            tracing::warn!(
+                "settings: {} line {}: a byte that is not text in UTF-8 or UTF-16, read as U+FFFD (a change in the menu saves it that way)",
+                path.display(),
+                i + 1
+            );
+        }
+    }
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -673,11 +736,26 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    larp_gpu::on_alt_enter(alt_enter_switched);
+    #[cfg(windows)]
+    {
+        larp_gpu::on_presenter_message(Some(
+            crate::modules::gameinput::mouse::handle_window_message,
+        ));
+    }
+}
+
+/// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
+fn alt_enter_switched(borderless: bool) {
+    if let Some(s) = state().as_mut() {
+        extra::alt_enter_switched(s, borderless);
+    }
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -686,6 +764,78 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -895,15 +1045,16 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
-    let external_upscaler = larp_gpu::dlss::external_active();
-    let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        match o.written() {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -966,10 +1117,16 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -999,21 +1156,13 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
-    let external_upscaler = larp_gpu::dlss::external_active();
-    let keep_taa = keep_game_taa();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let Some(v) = effective_block_value(
-                o.def.key,
-                pick.map(|i| o.def.choices[i].value),
-                external_upscaler,
-                keep_taa,
-            )
-            .or(o.title)
+            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1066,9 +1215,15 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use larp_game::settings::{SETTINGS, Target, size_of};
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
-    use super::{effective_block_value, legacy_ui_size, parse};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+
+    use super::{
+        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
+        parse, put, state,
+    };
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1098,18 +1253,118 @@ mod tests {
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
     }
 
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
     #[test]
-    fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
-        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
-        assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
-        // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
-        assert_eq!(effective_block_value("taa", None, false, false), None);
-        // Explicit user choice (menu or options.ini) always wins over automatic bypass.
-        assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
-        assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
-        // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
-        assert_eq!(effective_block_value("taa", None, true, true), None);
-        // Other settings are unaffected.
-        assert_eq!(effective_block_value("sharpen", None, true, false), None);
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The title's first [`applying`] of a block holding its own `taa`:
+    /// with `taa` at default the block keeps the title's value (nothing of
+    /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
+    /// the title's value is read first. The only test of this module that
+    /// sets [`super::STATE`].
+    #[test]
+    fn taa_at_default_leaves_the_titles_value_untouched() {
+        let taa = SETTINGS
+            .iter()
+            .find(|s| s.key == "taa")
+            .expect("setting exists");
+        let values: Vec<f64> = taa.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [0.0, 1.0, 2.0]);
+        // Non-zero title value (`1` or `2` depending on profile).
+        const TITLE: f64 = 2.0;
+        // With `taa` at `pick`: the block's `taa` after the apply, and the
+        // title's value as read.
+        let apply = |pick: Pick| {
+            *state() = Some(State {
+                path: PathBuf::new(),
+                file: file::File::parse(""),
+                opts: vec![Opt {
+                    def: taa,
+                    wanted: pick,
+                    running: pick,
+                    queued: None,
+                    title: None,
+                    env: None,
+                }],
+                menu: menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            });
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, taa.target, TITLE);
+                applying(block);
+                get(block, taa.target)
+            };
+            let title = state().take().and_then(|s| s.opts[0].title);
+            (after, title)
+        };
+        assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
+        for (i, c) in taa.choices.iter().enumerate() {
+            assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    /// `upscaler_mode` read from a variable of its own, so no other test
+    /// or the user's environment can race it.
+    fn scale_from_env(value: &str) -> Option<(String, f64)> {
+        const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::UpscalerScale)
+            .unwrap();
+        let s = Setting {
+            env: Some(VAR),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(VAR, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(VAR) };
+        got
+    }
+
+    #[test]
+    fn upscaler_scale_env_takes_the_choice_names() {
+        assert_eq!(
+            scale_from_env("quality"),
+            Some(("quality".to_owned(), 2.0 / 3.0))
+        );
+        assert_eq!(
+            scale_from_env(" Ultra Performance "),
+            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
+        );
+        assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
+        // A number still works, in range only.
+        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
+        assert_eq!(scale_from_env("0.2"), None);
+        assert_eq!(scale_from_env("junk"), None);
     }
 }
