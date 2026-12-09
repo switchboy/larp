@@ -77,53 +77,69 @@ unsafe extern "C" {
 /// return to the OS at finer granularity.
 const SMALL_VRAM_PERM_BLOCK: u64 = 32 << 20;
 const SMALL_VRAM_TRANSIENT_BLOCK: u64 = 16 << 20;
-/// Pool block size on larger discrete cards (> 10 GiB) and UMA adapters:
-/// preserves the original 64 MiB block size across all four pools (zero extra
-/// dedicated heaps or heap-count growth) while retaining 4-pool lifetime
-/// segregation.
+/// Pool block size on larger discrete cards (> 10 GiB), UMA adapters, and
+/// adapters whose memory architecture could not be queried: preserves the
+/// original 64 MiB block size across all four pools (zero extra dedicated heaps
+/// or heap-count growth) while retaining 4-pool lifetime segregation.
 const LARGE_VRAM_BLOCK: u64 = 64 << 20;
 /// Discrete cards at or below this dedicated VRAM / `--card-budget` threshold
 /// use the smaller block sizes for finer heap reclamation.
 const SMALL_VRAM_THRESHOLD: u64 = 10 << 30;
 
-/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA).
-fn adapter_is_uma(host: &crate::host::Host) -> bool {
+/// Decodes a `D3D12_FEATURE_ARCHITECTURE` query result into tri-state UMA
+/// classification (`None` when the query fails).
+fn decode_uma_architecture(query: windows::core::Result<()>, architecture: D3D12_FEATURE_DATA_ARCHITECTURE) -> Option<bool> {
+    query.ok().map(|()| architecture.UMA.0 != 0)
+}
+
+/// Whether D3D12 reports the host adapter as unified-memory architecture (UMA),
+/// or `None` if `D3D12_FEATURE_ARCHITECTURE` cannot be queried.
+fn adapter_is_uma(host: &crate::host::Host) -> Option<bool> {
     let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: CheckFeatureSupport fills the correctly sized architecture
     // structure for node zero on this live device.
-    unsafe {
+    let query = unsafe {
         host.device.CheckFeatureSupport(
             D3D12_FEATURE_ARCHITECTURE,
             (&raw mut architecture).cast(),
             size_of_val(&architecture) as u32,
         )
-    }
-    .is_ok()
-        && architecture.UMA.0 != 0
+    };
+    decode_uma_architecture(query, architecture)
 }
 
 /// Selects `(perm_block, transient_block)` from the adapter's memory model,
 /// dedicated VRAM, and optional `--card-budget` override.
 ///
-/// On UMA adapters, `DXGI_ADAPTER_DESC::DedicatedVideoMemory` is often only a
-/// small preallocated reservation (e.g. 128 MiB) rather than total usable GPU
-/// memory (#3722). Avoid treating that reservation as total capacity: preserve
-/// upstream's 64 MiB blocks on UMA unless `--card-budget` explicitly requests
-/// a `<= 10 GiB` tier.
-pub(crate) fn choose_block_sizes(dedicated_vram: Option<u64>, card_budget: Option<u64>, uma: bool) -> (u64, u64) {
-    let effective = if uma {
-        match card_budget {
+/// `uma` is tri-state:
+/// - `Some(false)`: confirmed discrete adapter; uses `dedicated_vram` (and
+///   `--card-budget` when lower).
+/// - `Some(true)`: confirmed UMA adapter; `DXGI_ADAPTER_DESC::DedicatedVideoMemory`
+///   is often only a small preallocated reservation (e.g. 128 MiB) rather than
+///   total usable GPU memory (#3722), so preserve upstream's 64 MiB blocks
+///   unless `--card-budget` explicitly requests a `<= 10 GiB` tier.
+/// - `None`: architecture query failed; stay conservative and preserve 64 MiB
+///   blocks unless `--card-budget` explicitly requests a `<= 10 GiB` tier.
+pub(crate) fn choose_block_sizes(
+    dedicated_vram: Option<u64>,
+    card_budget: Option<u64>,
+    uma: Option<bool>,
+) -> (u64, u64) {
+    let card_budget = card_budget.filter(|&b| b > 0);
+    let effective = match uma {
+        Some(false) => {
+            let dedicated = dedicated_vram.filter(|&v| v > 0);
+            match (dedicated, card_budget) {
+                (Some(v), Some(b)) => v.min(b),
+                (Some(v), None) => v,
+                (None, Some(b)) => b,
+                (None, None) => return (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK),
+            }
+        }
+        Some(true) | None => match card_budget {
             Some(b) => b,
             None => return (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK),
-        }
-    } else {
-        let dedicated = dedicated_vram.filter(|&v| v > 0);
-        match (dedicated, card_budget) {
-            (Some(v), Some(b)) => v.min(b),
-            (Some(v), None) => v,
-            (None, Some(b)) => b,
-            (None, None) => return (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK),
-        }
+        },
     };
     if effective <= SMALL_VRAM_THRESHOLD {
         (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK)
@@ -172,7 +188,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok((allocator, dedicated)) => {
                     tracing::info!(
-                        uma,
+                        uma = uma.map_or("unknown", |u| if u { "true" } else { "false" }),
                         dedicated_mb = dedicated.map_or(0, |v| v >> 20),
                         "placed textures: 4-pool tiered D3D12MA ({} MB permanent/RT, {} MB transient mip & 4 KiB), a \
                          heap made while the card's budget allows",
@@ -277,20 +293,25 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod block_size_tests {
-    use super::{LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, choose_block_sizes};
+    use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE;
+    use windows::core::HRESULT;
+
+    use super::{
+        LARGE_VRAM_BLOCK, SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK, choose_block_sizes, decode_uma_architecture,
+    };
 
     #[test]
     fn discrete_selects_smaller_blocks_at_or_below_10g_and_preserves_64m_above_10g() {
         let small = (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK);
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
-        assert_eq!(choose_block_sizes(Some(8 << 30), None, false), small);
-        assert_eq!(choose_block_sizes(Some(10 << 30), None, false), small);
-        assert_eq!(choose_block_sizes(Some(12 << 30), None, false), large);
-        assert_eq!(choose_block_sizes(Some(24 << 30), None, false), large);
+        assert_eq!(choose_block_sizes(Some(8 << 30), None, Some(false)), small);
+        assert_eq!(choose_block_sizes(Some(10 << 30), None, Some(false)), small);
+        assert_eq!(choose_block_sizes(Some(12 << 30), None, Some(false)), large);
+        assert_eq!(choose_block_sizes(Some(24 << 30), None, Some(false)), large);
         // `--card-budget` simulating an 8 GiB card on a 24 GiB discrete GPU uses the smaller blocks.
-        assert_eq!(choose_block_sizes(Some(24 << 30), Some(8 << 30), false), small);
+        assert_eq!(choose_block_sizes(Some(24 << 30), Some(8 << 30), Some(false)), small);
         // `--card-budget` higher than dedicated VRAM does not raise an 8 GiB discrete card out of the small tier.
-        assert_eq!(choose_block_sizes(Some(8 << 30), Some(12 << 30), false), small);
+        assert_eq!(choose_block_sizes(Some(8 << 30), Some(12 << 30), Some(false)), small);
     }
 
     #[test]
@@ -299,22 +320,49 @@ mod block_size_tests {
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
         // A UMA adapter reporting a small preallocated reservation (e.g. 128 MiB or 512 MiB)
         // must not be forced into the <= 10 GiB discrete block tier (#3722).
-        assert_eq!(choose_block_sizes(Some(128 << 20), None, true), large);
-        assert_eq!(choose_block_sizes(Some(512 << 20), None, true), large);
-        assert_eq!(choose_block_sizes(Some(0), None, true), large);
-        assert_eq!(choose_block_sizes(None, None, true), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), None, Some(true)), large);
+        assert_eq!(choose_block_sizes(Some(512 << 20), None, Some(true)), large);
+        assert_eq!(choose_block_sizes(Some(0), None, Some(true)), large);
+        assert_eq!(choose_block_sizes(None, None, Some(true)), large);
         // Explicit `--card-budget` override still selects the matching tier on UMA.
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), true), small);
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), true), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), Some(true)), small);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), Some(true)), large);
     }
 
     #[test]
     fn unknown_discrete_adapter_preserves_64m_default_unless_card_budget_set() {
         let small = (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK);
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
-        assert_eq!(choose_block_sizes(None, None, false), large);
-        assert_eq!(choose_block_sizes(Some(0), None, false), large);
-        assert_eq!(choose_block_sizes(None, Some(8 << 30), false), small);
-        assert_eq!(choose_block_sizes(None, Some(12 << 30), false), large);
+        assert_eq!(choose_block_sizes(None, None, Some(false)), large);
+        assert_eq!(choose_block_sizes(Some(0), None, Some(false)), large);
+        assert_eq!(choose_block_sizes(None, Some(8 << 30), Some(false)), small);
+        assert_eq!(choose_block_sizes(None, Some(12 << 30), Some(false)), large);
+    }
+
+    #[test]
+    fn architecture_query_failure_preserves_64m_even_with_small_dedicated_reservation() {
+        let small = (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK);
+        let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
+
+        // Verify query decoding preserves tri-state semantics instead of collapsing errors to discrete.
+        let mut uma_arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        uma_arch.UMA.0 = 1;
+        let discrete_arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+        let failed = HRESULT(0x8000_4005_u32 as i32).ok(); // E_FAIL
+
+        assert_eq!(decode_uma_architecture(Ok(()), uma_arch), Some(true));
+        assert_eq!(decode_uma_architecture(Ok(()), discrete_arch), Some(false));
+        assert_eq!(decode_uma_architecture(failed.clone(), uma_arch), None);
+        assert_eq!(decode_uma_architecture(failed, discrete_arch), None);
+
+        // When architecture query fails (`None`), even a small UMA-like dedicated reservation
+        // must stay on the conservative 64 MiB tier unless `--card-budget` explicitly overrides it.
+        assert_eq!(choose_block_sizes(Some(128 << 20), None, None), large);
+        assert_eq!(choose_block_sizes(Some(512 << 20), None, None), large);
+        assert_eq!(choose_block_sizes(Some(8 << 30), None, None), large);
+        assert_eq!(choose_block_sizes(Some(0), None, None), large);
+        assert_eq!(choose_block_sizes(None, None, None), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), None), small);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), None), large);
     }
 }
