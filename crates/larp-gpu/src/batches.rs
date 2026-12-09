@@ -18,6 +18,11 @@
 //!   batches (some 25 ms at 40 batches a second). A context that is never
 //!   given back keeps ageing, which tells a lost reference from slow jobs.
 //!
+//! A batch that finds none free waits for one to come back ([`wait_for_free`],
+//! up to [`WAIT_MOST`]) before the title's taking function runs: in play a
+//! context comes back within some 50 to 250 ms, and the title, which on the
+//! console never meets an empty pool, breaks instead of waiting.
+//!
 //! `apps/larp` calls [`began`] from its hook of the taking function, before
 //! the function runs; the frame line's report calls [`line`]. The counts
 //! are the title's own counters read once per batch, so two batches
@@ -25,7 +30,7 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The most contexts followed (a pool scaled past it is counted, its
 /// contexts past this not aged).
@@ -451,9 +456,10 @@ pub fn began(in_use: u32, capacity: u32, kind: u32, contexts: Option<&Contexts>,
             in_use,
             capacity,
             "frame batches: a batch of kind {} begins with every context of the title's pool in use ({}); \
-             the title breaks (0x80000003 at title+0x8F67E7) unless one comes back first (#2989)",
+             it waits up to {} s for one to come back, where the title would break (0x80000003 at title+0x8F67E7, #2989)",
             kind_text(kind, contexts.and_then(|c| node_record(graph, c.nodes_at, kind, &read_title))),
-            held.join("; ")
+            held.join("; "),
+            WAIT_MOST.as_secs()
         );
     }
     now
@@ -468,6 +474,51 @@ pub fn acquired(began: u64, capacity: u32, kind: u32, contexts: Option<&Contexts
     HOLDS.lock().unwrap_or_else(|e| e.into_inner()).acquired(began, now, kind, &looks[..seen]);
 }
 
+/// How long a batch that finds every context taken waits for one to come
+/// back before the title's taking function runs anyway, and breaks as it did.
+/// The contexts held when the pool ran out in #2989 were some 230 ms old.
+pub const WAIT_MOST: Duration = Duration::from_secs(5);
+
+/// Batches that waited for a context since the last line, the longest wait
+/// (ns), and the waits no context came back in.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_LONGEST: AtomicU64 = AtomicU64::new(0);
+static WAITS_IN_VAIN: AtomicU64 = AtomicU64::new(0);
+
+/// Waits while `free` says no context is free, a millisecond at a time, for
+/// at most `most`. Returns how long it waited and whether one came back.
+pub fn wait_for_free(free: impl Fn() -> bool, most: Duration) -> (Duration, bool) {
+    let start = Instant::now();
+    loop {
+        if free() {
+            return (start.elapsed(), true);
+        }
+        let waited = start.elapsed();
+        if waited >= most {
+            return (waited, false);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A batch of `kind` found no context free and waited `waited` for one;
+/// `came_back` whether one did.
+pub fn waited(waited: Duration, came_back: bool, kind: u32) {
+    let ns = waited.as_nanos() as u64;
+    WAITS.fetch_add(1, Relaxed);
+    WAIT_LONGEST.fetch_max(ns, Relaxed);
+    if came_back {
+        tracing::info!("frame batches: the batch of kind {kind:#x} had a context come back after {} ms; it goes on (#2989)", ms(ns));
+    } else {
+        WAITS_IN_VAIN.fetch_add(1, Relaxed);
+        tracing::error!(
+            "frame batches: the batch of kind {kind:#x} waited {} ms and no context came back; the title's take runs and \
+             breaks (0x80000003 at title+0x8F67E7, #2989)",
+            ms(ns)
+        );
+    }
+}
+
 /// What the line says besides the batch counts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Extra {
@@ -477,6 +528,9 @@ struct Extra {
     gap_most: u64,
     lock_wait_most: u64,
     lock_waits_long: u64,
+    waits: u64,
+    wait_longest: u64,
+    waits_in_vain: u64,
 }
 
 fn text(f: &Figures, x: &Extra) -> String {
@@ -494,9 +548,19 @@ fn text(f: &Figures, x: &Extra) -> String {
         format!("; the longest a context given back can have been held {} ms", ms(x.within_most))
     };
     let no_node = if x.no_node == 0 { String::new() } else { format!("; {} holds of contexts whose kind names no node", x.no_node) };
+    let waits = if x.waits == 0 {
+        String::new()
+    } else {
+        format!(
+            " ({} waited for one to come back, the longest {} ms; {} in vain)",
+            x.waits,
+            ms(x.wait_longest),
+            x.waits_in_vain
+        )
+    };
     format!(
         "frame batches: {} begun since the last line, the most contexts in use at once {} of {} ({} since the start); \
-         {} took the last free one, {} found none free{held}{within}{no_node}; the longest gap between batch starts {} ms; \
+         {} took the last free one, {} found none free{waits}{held}{within}{no_node}; the longest gap between batch starts {} ms; \
          the pager lock's longest wait {} ms ({} of 1 ms or more)",
         f.begun,
         f.most,
@@ -515,7 +579,17 @@ pub(crate) fn line() {
     if let Some(figures) = TALLY.take() {
         let (longest, no_node, within_most) = HOLDS.lock().unwrap_or_else(|e| e.into_inner()).take_longest();
         let (lock_wait_most, lock_waits_long) = crate::pager::lock_waits();
-        let x = Extra { longest, no_node, within_most, gap_most: GAP_MOST.swap(0, Relaxed), lock_wait_most, lock_waits_long };
+        let x = Extra {
+            longest,
+            no_node,
+            within_most,
+            gap_most: GAP_MOST.swap(0, Relaxed),
+            lock_wait_most,
+            lock_waits_long,
+            waits: WAITS.swap(0, Relaxed),
+            wait_longest: WAIT_LONGEST.swap(0, Relaxed),
+            waits_in_vain: WAITS_IN_VAIN.swap(0, Relaxed),
+        };
         tracing::info!("{}", text(&figures, &x));
     }
 }
@@ -528,6 +602,37 @@ mod tests {
 
     fn looks(held: &[(u32, u32)]) -> Vec<Look> {
         held.iter().map(|&(refs, kind)| Look { refs, kind }).collect()
+    }
+
+    #[test]
+    fn a_free_context_is_taken_without_a_wait() {
+        let (waited, came_back) = wait_for_free(|| true, WAIT_MOST);
+        assert!(came_back);
+        assert!(waited < Duration::from_millis(50), "no sleep when one is free: {waited:?}");
+    }
+
+    #[test]
+    fn a_batch_waits_until_a_context_comes_back() {
+        let looks = std::cell::Cell::new(0);
+        // Given back at the fourth look.
+        let (waited, came_back) = wait_for_free(
+            || {
+                looks.set(looks.get() + 1);
+                looks.get() >= 4
+            },
+            WAIT_MOST,
+        );
+        assert!(came_back);
+        assert_eq!(looks.get(), 4);
+        assert!(waited >= Duration::from_millis(3), "a millisecond between looks: {waited:?}");
+    }
+
+    #[test]
+    fn a_wait_no_context_ends_lets_the_take_run_after_the_most() {
+        let most = Duration::from_millis(20);
+        let (waited, came_back) = wait_for_free(|| false, most);
+        assert!(!came_back);
+        assert!(waited >= most && waited < most + Duration::from_secs(1), "{waited:?}");
     }
 
     #[test]
@@ -806,6 +911,18 @@ mod tests {
     }
 
     #[test]
+    fn the_line_says_the_waits_for_a_context() {
+        let f = Figures { begun: 200, most: 4, capacity: 3, last_free: 3, none_free: 2, most_ever: 4 };
+        let x = Extra { waits: 2, wait_longest: 37 * MS, waits_in_vain: 0, ..Extra::default() };
+        assert_eq!(
+            text(&f, &x),
+            "frame batches: 200 begun since the last line, the most contexts in use at once 4 of 3 (4 since the start); \
+             3 took the last free one, 2 found none free (2 waited for one to come back, the longest 37 ms; 0 in vain); \
+             the longest gap between batch starts 0 ms; the pager lock's longest wait 0 ms (0 of 1 ms or more)"
+        );
+    }
+
+    #[test]
     fn the_line_names_every_figure() {
         let f = Figures { begun: 812, most: 3, capacity: 3, last_free: 41, none_free: 0, most_ever: 3 };
         let x = Extra {
@@ -815,6 +932,7 @@ mod tests {
             gap_most: 31 * MS,
             lock_wait_most: 3 * MS,
             lock_waits_long: 5,
+            ..Extra::default()
         };
         assert_eq!(
             text(&f, &x),
