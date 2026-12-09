@@ -116,6 +116,26 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
     {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // TEST BUILD ONLY (#2989, the log-only arm): record the failed take and let
+    // the title break as it does without the fix. No wait, no retry.
+    {
+        // SAFETY: as `free`: the pool's pointer is in the image, the pool stays committed.
+        let (pool, head, in_use) = unsafe {
+            let pool = (take.pool as *const usize).read_volatile();
+            let head = if pool == 0 { 0 } else { (*((pool + take.free_head) as *const AtomicU64)).load(Ordering::Acquire) };
+            let in_use = if pool == 0 { 0 } else { ((pool + 0x10) as *const u32).read_volatile() };
+            (pool, head, in_use)
+        };
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::error!(
+            "frame batch pool (log-only test build): a take found it empty: thread {thread}, kind {:#x}, head {head:#018x} \
+             (tag {:#x}), in use {in_use}, pool {pool:#x}; the title breaks (#2989)",
+            context.R8 as u32,
+            head >> 32
+        );
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    #[allow(unreachable_code)]
     // SAFETY: the pool's pointer is in the image and the pool object stays
     // committed (`install`'s contract).
     let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, WAIT_MOST);
