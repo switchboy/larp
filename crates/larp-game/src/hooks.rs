@@ -1365,6 +1365,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// Where the take of a frame batch context breaks on an empty pool
+    /// (issue #2989, `apps/larp` `hooks.rs` `frame_batch_take`).
+    pub frame_batch_take: Option<FrameBatchTake>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2103,6 +2106,24 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    frame_batch_take: Some(FrameBatchTake {
+        pool: 0x99A_AD38,
+        free_head: 0x20,
+        free_index: 0x1_FFFF,
+        free_none: 0x1_FFFE,
+        // mov rcx, [rip+90B472Ah] (the pool); mov rax, [rcx+20h]; cmp eax, 1FFFEh;
+        // je +0x8F67E7.
+        retest: Load {
+            rva: 0x8F_6607,
+            old: &[
+                0x48, 0x8B, 0x0D, 0x2A, 0x47, 0x0B, 0x09, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x0F, 0x84,
+                0xCA, 0x01, 0x00, 0x00,
+            ],
+            new: &[],
+        },
+        breaks: 0x8F_67E7,
+        empty_rsi: 0xFFFF_FFFF_0000_0000,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2137,6 +2158,39 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The title's take of a frame batch context (issue #2989). Each parallel
+/// batch of its job graph takes one of a fixed pool's contexts (three on
+/// the Series S profile) in `+0x8F65B0`, which pops the pool's lock-free
+/// free list and, when the list is empty, jumps to an `int3`: on the
+/// console the pool never runs dry, under Proton it does (the pool is at
+/// capacity most seconds of play, and a batch begun in a hitch finds it
+/// empty while the contexts held come back within a few milliseconds). The
+/// breakpoint is caught and the take sent back to test the list again once
+/// a context is back (`larp_loader::frame_batch_take`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBatchTake {
+    /// Offset in the image of the pointer to the pool, and in the pool of
+    /// its free list's head (u64, changed with `lock cmpxchg`): the first
+    /// free context's index in the `free_index` bits, `free_none` there
+    /// when none is free.
+    pub pool: usize,
+    pub free_head: usize,
+    pub free_index: u64,
+    pub free_none: u64,
+    /// The take's test of the head, from the load of the pool's pointer to
+    /// the `je` to `breaks` (`old`, compared before the handler goes in;
+    /// `new` unused): the take resumes at its first byte. Between the two
+    /// only `rcx` and `rax` change.
+    pub retest: Load,
+    /// Offset in the image of the `int3` (padding after the take's tail
+    /// jump), and `rsi` on the way from the test: `movabs rsi,
+    /// 0xFFFFFFFF00000000` at `+0x8F65D6`, which `+0x8F6650` replaces with
+    /// the contexts' storage. The take's other jump there (no storage, after
+    /// a context was taken) has `rsi` 0, and is left alone.
+    pub breaks: usize,
+    pub empty_rsi: u64,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
