@@ -2463,15 +2463,21 @@ static FRAME_BATCH_BEGIN: AtomicUsize = AtomicUsize::new(0);
 /// The pointer to the title's pool of batch contexts, the offsets in it of
 /// its capacity, the contexts in use, their storage, their size and their
 /// pages' counts, and the offsets in a context of its open references and
-/// its batch's kind.
-static FRAME_BATCH_POOL: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+/// its batch's kind, the job graph's node table, and the pool's free list
+/// with the index bits of its head and the index that says none is free.
+static FRAME_BATCH_POOL: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
 
 /// In place of the title's beginning of a frame batch: four register
 /// arguments (the third the batch's kind) and a fifth on the stack (the
 /// function reads nothing above it), `rax` passed back. The pool and its
-/// contexts are read first, then the function runs as it was.
+/// contexts are read first; when no context is free the batch waits for one
+/// to come back (`larp_gpu::batches::wait_for_free`), where the function
+/// would break at once; then the function runs as it was. Takers are not
+/// serialized (the function begins the batch too, which can take again), so
+/// two waiters can both see one context come back: the later one then breaks
+/// in the function, as every one did before.
 extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
-    let [pointer, capacity_at, in_use_at, storage_at, stride_at, pages_at, refs_at, kind_at, nodes_at] =
+    let [pointer, capacity_at, in_use_at, storage_at, stride_at, pages_at, refs_at, kind_at, nodes_at, free_at, free_index, free_none] =
         FRAME_BATCH_POOL.each_ref().map(|at| at.load(Ordering::Acquire));
     // SAFETY: `pointer` lies in the image; the title made the pool before its
     // job graph began a batch (the function itself reads the pool without a
@@ -2499,6 +2505,16 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
         let capacity = counter(pool + capacity_at);
         // The first argument is the job graph, whose node table names the batch's node.
         let began = larp_gpu::batches::began(counter(pool + in_use_at), capacity, c as u32, contexts.as_ref(), a as usize);
+        // The head the function reads (aligned; changed with `lock cmpxchg`).
+        // SAFETY: inside the pool object, which stays committed.
+        let free = || {
+            let head = unsafe { (*((pool + free_at) as *const std::sync::atomic::AtomicU64)).load(Ordering::Acquire) };
+            head & free_index as u64 != free_none as u64
+        };
+        if !free() {
+            let (waited, came_back) = larp_gpu::batches::wait_for_free(free, larp_gpu::batches::WAIT_MOST);
+            larp_gpu::batches::waited(waited, came_back, c as u32);
+        }
         taken = Some((began, capacity, contexts));
     }
     // SAFETY: the function as it was, with its arguments.
@@ -2514,14 +2530,28 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
 
 /// Detours the title's beginning of a frame batch in the image at `base`,
 /// if it is a build we have it for, so the frame line counts how full the
-/// pool of batch contexts gets (#2989; `larp_gpu::batches`). What the title
-/// does is unchanged. Call before the title runs.
+/// pool of batch contexts gets (#2989; `larp_gpu::batches`), and a batch
+/// that finds none free waits for one instead of breaking the title. Call
+/// before the title runs.
 pub fn frame_batches(blake3_hex: &str, base: usize) {
     let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batches.as_ref()) else {
         tracing::debug!("hook: none for this build (frame batches): their pool is not counted");
         return;
     };
-    let values = [base + b.pool, b.capacity_at, b.in_use_at, b.storage_at, b.stride_at, b.pages_at, b.refs_at, b.kind_at, b.nodes_at];
+    let values = [
+        base + b.pool,
+        b.capacity_at,
+        b.in_use_at,
+        b.storage_at,
+        b.stride_at,
+        b.pages_at,
+        b.refs_at,
+        b.kind_at,
+        b.nodes_at,
+        b.free_at,
+        b.free_index as usize,
+        b.free_none as usize,
+    ];
     for (slot, value) in FRAME_BATCH_POOL.iter().zip(values) {
         slot.store(value, Ordering::Release);
     }

@@ -2044,6 +2044,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         refs_at: 0x964C,
         kind_at: 0x961A,
         nodes_at: 0x1098,
+        // title+0x8F6607..0x8F6617: `mov rax,[pool+0x20]; cmp eax,0x1fffe; je` the int3,
+        // the index masked with 0x1ffff (+0x8F662F).
+        free_at: 0x20,
+        free_index: 0x1_FFFF,
+        free_none: 0x1_FFFE,
     }),
 }];
 
@@ -2125,6 +2130,13 @@ pub struct FrameBatches {
     /// in its third byte (i8) and the index in its low half (i16), as the
     /// general entry to the taking function splits it (title+0x8F6570).
     pub nodes_at: usize,
+    /// Offset in the pool of its free list's head (u64, changed with `lock
+    /// cmpxchg`): the first free context's index in its low bits
+    /// (`free_index`), `free_none` there when none is free. The taking
+    /// function breaks (`int3`) at once when it reads `free_none`.
+    pub free_at: usize,
+    pub free_index: u64,
+    pub free_none: u64,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
