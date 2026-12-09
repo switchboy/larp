@@ -2094,6 +2094,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         free_at: 0x20,
         free_index: 0x1_FFFF,
         free_none: 0x1_FFFE,
+        // +0x8F67E7: int3. +0x8F6607: `mov rcx,[pool]`; `mov rax,[rcx+0x20]`; `cmp eax,0x1fffe`;
+        // `je +0x8F67E7`. rsi = 0xffffffff00000000 from +0x8F65D6 until +0x8F6650 loads the storage.
+        breaks_at: 0x8F_67E7,
+        retry_at: 0x8F_6607,
+        empty_rsi: 0xFFFF_FFFF_0000_0000,
     }),
 }];
 
@@ -2182,6 +2187,15 @@ pub struct FrameBatches {
     pub free_at: usize,
     pub free_index: u64,
     pub free_none: u64,
+    /// The taking function's `int3` (its jump on `free_none` goes there),
+    /// and the instruction that loads the pool and its free list's head
+    /// before that test: the title resumes there to test the head again.
+    /// From it to the test only `rcx` and `rax` change. The function's
+    /// other jump to the `int3` (no storage, after a context was taken) has
+    /// `rsi` 0 where the empty case's still holds `empty_rsi`.
+    pub breaks_at: usize,
+    pub retry_at: usize,
+    pub empty_rsi: u64,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
