@@ -2531,8 +2531,9 @@ extern "system" fn frame_batch_begin(a: u64, b: u64, c: u64, d: u64, e: u64) -> 
 /// Detours the title's beginning of a frame batch in the image at `base`,
 /// if it is a build we have it for, so the frame line counts how full the
 /// pool of batch contexts gets (#2989; `larp_gpu::batches`), and a batch
-/// that finds none free waits for one instead of breaking the title. Call
-/// before the title runs.
+/// that finds none free waits for one instead of breaking the title (one
+/// that loses the last to another thread is caught at the title's
+/// breakpoint and sent back to its test). Call before the title runs.
 pub fn frame_batches(blake3_hex: &str, base: usize) {
     let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batches.as_ref()) else {
         tracing::debug!("hook: none for this build (frame batches): their pool is not counted");
@@ -2562,7 +2563,18 @@ pub fn frame_batches(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_batch_begin as *const () as usize, &FRAME_BATCH_BEGIN)
     } {
-        Ok(()) => tracing::debug!("hook: the frame batches' beginning at title+{:#x} (their pool counted)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the frame batches' beginning at title+{:#x} (their pool counted)", f.rva);
+            larp_gpu::batches::catch_empty_takes(larp_gpu::batches::EmptyTake {
+                pool: base + b.pool,
+                free_at: b.free_at,
+                free_index: b.free_index,
+                free_none: b.free_none,
+                breaks: base + b.breaks_at,
+                retry: base + b.retry_at,
+                empty_rsi: b.empty_rsi,
+            });
+        }
         Err(e) => tracing::warn!("hook: the frame batches' beginning at title+{:#x} not placed: {e}; their pool is not counted", f.rva),
     }
 }

@@ -21,7 +21,11 @@
 //! A batch that finds none free waits for one to come back ([`wait_for_free`],
 //! up to [`WAIT_MOST`]) before the title's taking function runs: in play a
 //! context comes back within some 50 to 250 ms, and the title, which on the
-//! console never meets an empty pool, breaks instead of waiting.
+//! console never meets an empty pool, breaks instead of waiting. A take that
+//! loses the last free one to another thread after that wait meets the
+//! title's `int3`; `apps/larp` catches that one breakpoint, waits again and
+//! sends the title back to its own test ([`retried`]), so the title's
+//! `lock cmpxchg` decides which take gets a context.
 //!
 //! `apps/larp` calls [`began`] from its hook of the taking function, before
 //! the function runs; the frame line's report calls [`line`]. The counts
@@ -484,6 +488,10 @@ pub const WAIT_MOST: Duration = Duration::from_secs(5);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static WAIT_LONGEST: AtomicU64 = AtomicU64::new(0);
 static WAITS_IN_VAIN: AtomicU64 = AtomicU64::new(0);
+/// Takes that found the pool empty in the title's own test (a context
+/// taken by another thread between [`wait_for_free`] and the take) and were
+/// sent back to test again ([`retried`]).
+static RETRIES: AtomicU64 = AtomicU64::new(0);
 
 /// Waits while `free` says no context is free, a millisecond at a time, for
 /// at most `most`. Returns how long it waited and whether one came back.
@@ -519,6 +527,101 @@ pub fn waited(waited: Duration, came_back: bool, kind: u32) {
     }
 }
 
+/// A take found the pool empty in the title's own test and, `came_back`
+/// whether a context came back within [`WAIT_MOST`] after `waited`, is
+/// sent back to test again; one that did not breaks as it did.
+pub fn retried(waited: Duration, came_back: bool, kind: u32) {
+    let n = RETRIES.fetch_add(1, Relaxed);
+    if !came_back {
+        tracing::error!(
+            "frame batches: a take (kind {kind:#x}) found the pool empty in the title's own test and no context came back \
+             in {} ms; it breaks (0x80000003 at title+0x8F67E7, #2989)",
+            waited.as_millis()
+        );
+    } else if n < 8 {
+        tracing::info!(
+            "frame batches: a take (kind {kind:#x}) lost the last free context to another thread; a context came back \
+             after {} ms and the title's test runs again (#2989)",
+            waited.as_millis()
+        );
+    }
+}
+
+/// Where the title's taking function breaks on an empty pool, and how to
+/// send it back to its own test (`larp_game::hooks::FrameBatches`).
+#[derive(Debug, Clone, Copy)]
+pub struct EmptyTake {
+    /// The pointer to the pool, and in the pool its free list's head.
+    pub pool: usize,
+    pub free_at: usize,
+    pub free_index: u64,
+    pub free_none: u64,
+    /// The `int3`, the instruction to resume at, and `rsi` on the empty path.
+    pub breaks: usize,
+    pub retry: usize,
+    pub empty_rsi: u64,
+}
+
+impl EmptyTake {
+    /// Whether the pool's free list holds a context.
+    fn free(&self) -> bool {
+        // SAFETY: the pool's pointer lies in the image and the pool object
+        // stays committed; the head is an aligned u64 the title changes with
+        // `lock cmpxchg`.
+        unsafe {
+            let pool = (self.pool as *const usize).read_volatile();
+            pool != 0
+                && (*((pool + self.free_at) as *const AtomicU64)).load(std::sync::atomic::Ordering::Acquire) & self.free_index
+                    != self.free_none
+        }
+    }
+
+    /// Whether a breakpoint at `at` with these registers is the empty
+    /// pool's: the head's index in `eax`, `rsi` still the empty path's.
+    fn is_empty_take(&self, at: usize, rax: u64, rsi: u64) -> bool {
+        // Wine and Windows may report an int3 at itself or just past it.
+        (at == self.breaks || at == self.breaks + 1) && rax & self.free_index == self.free_none && rsi == self.empty_rsi
+    }
+}
+
+static EMPTY_TAKE: OnceLock<EmptyTake> = OnceLock::new();
+
+/// Catches the title's breakpoint on an empty pool (a take that lost the
+/// last free context to another thread): waits for one to come back and
+/// resumes the title at its own test, so its `lock cmpxchg` decides which
+/// take gets it. Any other breakpoint, and one where none came back within
+/// [`WAIT_MOST`], goes on as it did. Once.
+pub fn catch_empty_takes(take: EmptyTake) {
+    use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched and the
+        // context of the thread that raised it.
+        let (r, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+        let Some(take) = EMPTY_TAKE.get() else { return EXCEPTION_CONTINUE_SEARCH };
+        if r.ExceptionCode != EXCEPTION_BREAKPOINT as NTSTATUS
+            || !take.is_empty_take(r.ExceptionAddress as usize, context.Rax, context.Rsi)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let (waited, came_back) = wait_for_free(|| take.free(), WAIT_MOST);
+        // The batch's kind is still in r8.
+        retried(waited, came_back, context.R8 as u32);
+        if !came_back {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        context.Rip = take.retry as u64;
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+    if EMPTY_TAKE.set(take).is_ok() {
+        // SAFETY: the handler reads the record and the pool, and changes
+        // the context only of the one breakpoint it knows.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_break)) };
+    }
+}
+
 /// What the line says besides the batch counts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Extra {
@@ -531,6 +634,7 @@ struct Extra {
     waits: u64,
     wait_longest: u64,
     waits_in_vain: u64,
+    retries: u64,
 }
 
 fn text(f: &Figures, x: &Extra) -> String {
@@ -548,14 +652,15 @@ fn text(f: &Figures, x: &Extra) -> String {
         format!("; the longest a context given back can have been held {} ms", ms(x.within_most))
     };
     let no_node = if x.no_node == 0 { String::new() } else { format!("; {} holds of contexts whose kind names no node", x.no_node) };
-    let waits = if x.waits == 0 {
+    let waits = if x.waits == 0 && x.retries == 0 {
         String::new()
     } else {
         format!(
-            " ({} waited for one to come back, the longest {} ms; {} in vain)",
+            " ({} waited for one to come back, the longest {} ms; {} in vain; {} lost one to another thread and tested again)",
             x.waits,
             ms(x.wait_longest),
-            x.waits_in_vain
+            x.waits_in_vain,
+            x.retries
         )
     };
     format!(
@@ -589,6 +694,7 @@ pub(crate) fn line() {
             waits: WAITS.swap(0, Relaxed),
             wait_longest: WAIT_LONGEST.swap(0, Relaxed),
             waits_in_vain: WAITS_IN_VAIN.swap(0, Relaxed),
+            retries: RETRIES.swap(0, Relaxed),
         };
         tracing::info!("{}", text(&figures, &x));
     }
@@ -602,6 +708,29 @@ mod tests {
 
     fn looks(held: &[(u32, u32)]) -> Vec<Look> {
         held.iter().map(|&(refs, kind)| Look { refs, kind }).collect()
+    }
+
+    fn empty_take() -> EmptyTake {
+        EmptyTake {
+            pool: 0,
+            free_at: 0x20,
+            free_index: 0x1_FFFF,
+            free_none: 0x1_FFFE,
+            breaks: 0x1_408F_67E7,
+            retry: 0x1_408F_6607,
+            empty_rsi: 0xFFFF_FFFF_0000_0000,
+        }
+    }
+
+    #[test]
+    fn only_the_empty_pools_breakpoint_is_caught() {
+        let t = empty_take();
+        let (at, tag, empty) = (0x1_408F_67E7, 0x513b_0000_0000, 0xFFFF_FFFF_0000_0000);
+        assert!(t.is_empty_take(at, tag | 0x1_FFFE, empty), "c1-1/f2-5's registers");
+        assert!(t.is_empty_take(at + 1, tag | 0x1_FFFE, empty), "reported just past the int3");
+        assert!(!t.is_empty_take(at, tag | 0x0_0002, empty), "a head with a free context");
+        assert!(!t.is_empty_take(at, tag | 0x1_FFFE, 0), "the no-storage jump: rsi 0, a context already taken");
+        assert!(!t.is_empty_take(at + 2, tag | 0x1_FFFE, empty), "another breakpoint");
     }
 
     #[test]
@@ -913,11 +1042,12 @@ mod tests {
     #[test]
     fn the_line_says_the_waits_for_a_context() {
         let f = Figures { begun: 200, most: 4, capacity: 3, last_free: 3, none_free: 2, most_ever: 4 };
-        let x = Extra { waits: 2, wait_longest: 37 * MS, waits_in_vain: 0, ..Extra::default() };
+        let x = Extra { waits: 2, wait_longest: 37 * MS, waits_in_vain: 0, retries: 1, ..Extra::default() };
         assert_eq!(
             text(&f, &x),
             "frame batches: 200 begun since the last line, the most contexts in use at once 4 of 3 (4 since the start); \
-             3 took the last free one, 2 found none free (2 waited for one to come back, the longest 37 ms; 0 in vain); \
+             3 took the last free one, 2 found none free (2 waited for one to come back, the longest 37 ms; 0 in vain; \
+             1 lost one to another thread and tested again); \
              the longest gap between batch starts 0 ms; the pager lock's longest wait 0 ms (0 of 1 ms or more)"
         );
     }
