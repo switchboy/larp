@@ -29,8 +29,10 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+#[cfg(windows)]
+use std::sync::Condvar;
+use std::sync::Mutex;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -70,6 +72,7 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -193,13 +196,29 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
     }
 }
 
+/// The actuator gain's range in dB, for the variable and the F10 row alike.
+const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -24.0..=24.0;
+
+/// The linear actuator gain for `db`, clamped to [`GAIN_DB_RANGE`]; `None`
+/// for NaN or an infinity.
+fn linear_gain(db: f32) -> Option<f32> {
+    db.is_finite().then(|| 10f32.powf(db.clamp(*GAIN_DB_RANGE.start(), *GAIN_DB_RANGE.end()) / 20.0))
+}
+
+/// The start gain from `LARP_HAPTICS_GAIN_DB`'s text: [`DEFAULT_GAIN_DB`]
+/// when it is unset or not a number, and clamped like the F10 row, so a
+/// value such as `40` cannot turn every effect into a clipped full-strength
+/// buzz.
+fn gain_from_text(text: Option<&str>) -> f32 {
+    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
+    if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+        tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+    }
+    db.and_then(linear_gain).unwrap_or_else(|| 10f32.powf(DEFAULT_GAIN_DB / 20.0))
+}
+
 fn gain_from_env() -> f32 {
-    let db = std::env::var("LARP_HAPTICS_GAIN_DB")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|db| db.is_finite())
-        .unwrap_or(DEFAULT_GAIN_DB);
-    10f32.powf(db / 20.0)
+    gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
 }
 
 /// The `PadHaptics` group, once the title has made it.
@@ -304,14 +323,106 @@ fn start_player() {
     );
 }
 
+#[cfg(windows)]
+static WAKE_SEQ: Mutex<u64> = Mutex::new(0);
+#[cfg(windows)]
+static WAKE: Condvar = Condvar::new();
+
+#[cfg(windows)]
+fn wake_seq() -> u64 {
+    *WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(windows)]
+fn wake_player() {
+    let mut seq = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *seq = seq.wrapping_add(1);
+    WAKE.notify_all();
+}
+
+#[cfg(windows)]
+fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
+    let guard = WAKE_SEQ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = WAKE.wait_timeout_while(guard, timeout, |seq| {
+        *seq == since_seq && !STOPPING.load(Ordering::Acquire)
+    });
+}
+
 /// Called by [`super::playstation`] when a PlayStation pad connects after
 /// launch so USB PadHaptics starts automatically even if the pad was asleep or
-/// unplugged at startup.
+/// unplugged at startup, and wakes an already-running player thread immediately
+/// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+    {
         start_player();
+        wake_player();
     }
+}
+
+/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_gain_db(db: f32) {
+    if let Some(linear) = linear_gain(db) {
+        GAIN.store(linear.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
+/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
+/// was disabled at startup (requires restart).
+#[cfg(windows)]
+pub(super) fn set_live_mode(mode: &str) -> bool {
+    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    match parse_haptics_setting(Some(mode)) {
+        HapticsSetting::Off => {
+            LIVE_DISABLED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
+        }
+        HapticsSetting::ForceOn => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if PLAYER_STARTED.load(Ordering::Acquire) {
+                ACTIVE.store(true, Ordering::Release);
+            } else {
+                start_player();
+            }
+        }
+        HapticsSetting::Auto => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if super::playstation::present() {
+                if PLAYER_STARTED.load(Ordering::Acquire) {
+                    ACTIVE.store(true, Ordering::Release);
+                } else {
+                    start_player();
+                }
+            } else {
+                ACTIVE.store(false, Ordering::Release);
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -323,6 +434,7 @@ pub(super) fn stop() {
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
+    wake_player();
 }
 
 #[cfg(all(windows, test))]
@@ -334,6 +446,7 @@ pub(super) fn player_started_for_test() -> bool {
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -475,6 +588,7 @@ mod player {
         }
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
+            let before_probe = super::wake_seq();
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
                 Ok(Some((device, name))) => {
@@ -501,13 +615,39 @@ mod player {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(3));
+            super::wait_for_retry(before_probe, Duration::from_secs(3));
         }
     }
 
     /// Whether an endpoint name is the controller's.
     pub(super) fn is_dualsense(name: &str) -> bool {
         name.contains("DualSense") || name.contains("Wireless Controller")
+    }
+
+    /// Picks the first matching DualSense candidate whose probed channel count
+    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
+    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
+    where
+        I: IntoIterator<Item = (D, String)>,
+        F: FnMut(&D, &str) -> Result<u16, E>,
+        E: std::fmt::Display,
+    {
+        for (device, name) in candidates {
+            if !is_dualsense(&name) {
+                continue;
+            }
+            match probe_channels(&device, &name) {
+                Ok(4) => return Some((device, name)),
+                Ok(channels) => {
+                    tracing::debug!(name, channels, "haptics: skipping non-4-channel controller endpoint");
+                }
+                Err(error) => {
+                    tracing::debug!(name, %error, "haptics: skipping unavailable controller endpoint");
+                }
+            }
+        }
+        None
     }
 
     /// The controller's endpoint: a render endpoint by its name, with 4 channels.
@@ -518,8 +658,12 @@ mod player {
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            for i in 0..list.GetCount()? {
-                let device = list.Item(i)?;
+            let count = list.GetCount()?;
+            let mut candidates = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(device) = list.Item(i) else {
+                    continue;
+                };
                 let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
                     continue;
                 };
@@ -533,18 +677,18 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                if !is_dualsense(&name) {
-                    continue;
-                }
+                candidates.push((device, name));
+            }
+            Ok(select_endpoint(candidates, |device, _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
+                if format.is_null() {
+                    return Ok(0);
+                }
                 let channels = (*format).nChannels;
                 CoTaskMemFree(Some(format as *const _));
-                if channels == 4 {
-                    return Ok(Some((device, name)));
-                }
-            }
-            Ok(None)
+                Ok::<u16, windows::core::Error>(channels)
+            }))
         }
     }
 
@@ -554,6 +698,10 @@ mod player {
         unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
+            if format.is_null() {
+                tracing::warn!(name, "haptics: controller returned null mix format; retrying");
+                return Ok(());
+            }
             let f = *format;
             let float = f.wFormatTag == FLOAT_TAG
                 || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
@@ -728,6 +876,56 @@ mod tests {
         assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
+        let candidates = vec![
+            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
+            (1u32, "Speakers (Wireless Controller)".to_owned()),
+            (2u32, "Headset (Wireless Controller)".to_owned()),
+            (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
+        ];
+        let picked = player::select_endpoint(candidates, |&id, _| match id {
+            1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
+            2 => Ok(2),
+            3 => Ok(4),
+            other => panic!("non-DualSense endpoint {other} should not be probed"),
+        });
+        assert_eq!(
+            picked,
+            Some((3u32, "Speakers (DualSense Wireless Controller)".to_owned()))
+        );
+
+        // When every matching candidate fails or is non-4-channel, returns None cleanly.
+        let none = player::select_endpoint(
+            vec![
+                (10u32, "Speakers (Wireless Controller)".to_owned()),
+                (11u32, "Headset (DualSense Wireless Controller)".to_owned()),
+            ],
+            |&id, _| if id == 10 { Err("unavailable") } else { Ok(2) },
+        );
+        assert_eq!(none, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wake_player_interrupts_reconnect_wait_promptly() {
+        use std::time::{Duration, Instant};
+
+        let seq = wake_seq();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            wake_player();
+        });
+        let started = Instant::now();
+        wait_for_retry(seq, Duration::from_secs(3));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "retry wait should wake promptly on USB reconnect or shutdown"
+        );
+        waker.join().unwrap();
+    }
+
     #[test]
     fn haptics_env_parser_trims_whitespace() {
         assert_eq!(parse_haptics_setting(None), HapticsSetting::Auto);
@@ -741,5 +939,35 @@ mod tests {
         assert_eq!(parse_haptics_setting(Some("1")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+    }
+
+    #[test]
+    fn live_gain_updates_linear_scale_and_clamps() {
+        set_gain_db(0.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+        set_gain_db(6.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
+        set_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_gain_db(-100.0);
+        let min_scale = 10f32.powf(-24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+        set_gain_db(f32::NAN);
+        set_gain_db(f32::INFINITY);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_start_gain_is_clamped_like_the_live_one() {
+        let db = |db: f32| 10f32.powf(db / 20.0);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        assert!(close(gain_from_text(Some("40")), db(24.0)));
+        assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+        assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
+        assert!(close(gain_from_text(Some("0")), 1.0));
+        for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+            assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+        }
     }
 }

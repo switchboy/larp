@@ -123,7 +123,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
 /// The export's text.
 pub(super) fn render(entries: &[Entry]) -> String {
     let mut out = String::from(
-        "; CNF-Larp settings export (F10 menu). Share this file and import it with\n\
+        "; LarpCity settings export (F10 menu). Share this file and import it with\n\
          ; F10 > Import settings (Picture tab; Display tab in the new look).\n\
          ; Never in it: folders (pipeline cache), paths, DLLs, device names,\n\
          ; memory budgets. Unknown keys are ignored and invalid values skipped.\n\n",
@@ -252,7 +252,7 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
         }
         let bad = |plan: &mut Plan| not_a_value(plan, &name, &l.value);
         match l.section.as_str() {
-            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == l.key) {
+            SETTINGS_SECTION => match SETTINGS.iter().position(|d| d.key == larp_game::settings::renamed_key(&l.key).unwrap_or(&l.key)) {
                 None => plan.ignored.push(name),
                 Some(i) => match parse_choice(&SETTINGS[i], &l.value) {
                     Some(pick) => plan.settings.push((i, pick)),
@@ -350,10 +350,17 @@ impl Outcome {
 }
 
 /// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does) and not the panels' (read at their
-/// next painting).
+/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
+/// painting), and not live DualSense controls (`ds_trigger_strength`,
+/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
-    key != "display_mode" && !key.starts_with("panel_")
+    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
+}
+
+fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
+    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+        && !key.starts_with("panel_")
+        && !(key == "ds_haptics" && haptics_live)
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
@@ -498,14 +505,23 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
+/// Columns as the panel counts them: a CJK character takes two, so a path
+/// under a Chinese or Japanese user name still fits its line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+    use larp_core::i18n::{char_width, display_width};
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
-    format!("...{tail}")
+    let room = width.saturating_sub(3);
+    let (mut used, mut start) = (0, text.len());
+    for (at, c) in text.char_indices().rev() {
+        used += char_width(c);
+        if used > room {
+            break;
+        }
+        start = at;
+    }
+    format!("...{}", &text[start..])
 }
 
 /// Where the export is written: beside `settings.ini`.
@@ -785,6 +801,15 @@ mod tests {
     }
 
     #[test]
+    fn an_export_with_an_old_key_still_imports() {
+        let text = "[larp-settings]\nversion = 1\n[settings]\ntex_lod_scale_global = 0.75\n";
+        let plan = plan(&parse(text).unwrap());
+        assert_eq!(plan.settings.len(), 1);
+        assert_eq!(SETTINGS[plan.settings[0].0].key, "texture_distance_all");
+        assert!(plan.ignored.is_empty());
+    }
+
+    #[test]
     fn unknown_keys_are_ignored_and_invalid_values_are_skipped() {
         let text = "[larp-settings]\nversion = 1\n[settings]\nno_such_option = 3\ngamma = banana\nupscaler = default\n\
                     [menu]\nsee = 33\nstyle = sideways\nfuture_thing = 1\n[controls]\nsensitivity = 99\nmove_up = NotAKey\n\
@@ -916,8 +941,13 @@ mod tests {
     #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
+        assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("panel_anything"));
+        assert!(!start_needs_restart("ds_lightbar"));
+        assert!(!start_needs_restart("haptics_gain"));
+        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
+        assert!(start_needs_restart_with_haptics("ds_haptics", false));
         assert!(start_needs_restart("advisor"));
     }
 
@@ -963,5 +993,29 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
+    }
+
+    #[test]
+    fn a_path_with_cjk_names_fits_its_columns() {
+        use larp_core::i18n::display_width;
+        let path = r"C:\Users\张伟\文档\我的游戏\存档\larp-settings-export.ini";
+        for width in [28, 30, 31, 34, 40] {
+            let s = shorten_tail(path, width);
+            assert!(
+                display_width(&s) <= width,
+                "{s} is {} columns, not {width}",
+                display_width(&s)
+            );
+            assert!(
+                display_width(&s) >= width - 1,
+                "{s} wastes room in {width} columns"
+            );
+            assert!(
+                s.starts_with("...") && s.ends_with("larp-settings-export.ini"),
+                "{s}"
+            );
+        }
+        // A path that fits in columns is left whole.
+        assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
     }
 }
