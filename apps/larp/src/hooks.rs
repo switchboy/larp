@@ -781,6 +781,89 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Keeps the title's take of a frame batch context from breaking on an
+/// empty pool, in the image at `base`, if it is a build we have it for
+/// (`larp_game::hooks::FrameBatchTake`, issue #2989): the take's breakpoint
+/// is caught and the take sent back to its test once a context is back
+/// (`larp_loader::frame_batch_take`). Under Wine only: the pool has been
+/// seen running dry only under Proton (every report in #2989 and #2866),
+/// and on Windows nothing is put in. Call before the title runs.
+pub fn frame_batch_take(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a take that finds the frame batch pool empty breaks the title (#2989)";
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batch_take.as_ref()) else {
+        tracing::debug!("hook: none for this build (frame batch take): {WITHOUT}");
+        return;
+    };
+    if !larp_gpu::on_wine() {
+        tracing::debug!("hook: frame batch take left as the title has it (not under Wine)");
+        return;
+    }
+    let (retest, breaks) = (base + t.retest.rva, base + t.breaks);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the test's bytes and the int3 lie in its code.
+    let (test, int3) = unsafe { (std::slice::from_raw_parts(retest as *const u8, t.retest.old.len()), *(breaks as *const u8)) };
+    if test != t.retest.old || int3 != 0xCC {
+        tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the take's test or its int3 is not the code expected; {WITHOUT}",
+            t.retest.rva
+        );
+        return;
+    }
+    let take = larp_loader::frame_batch_take::EmptyTake {
+        pool: base + t.pool,
+        free_head: t.free_head,
+        free_index: t.free_index,
+        free_none: t.free_none,
+        breaks,
+        retest,
+        empty_rsi: t.empty_rsi,
+    };
+    // SAFETY: the bytes just compared are the take's test of the head (rcx
+    // and rax only) and the int3 it jumps to; `pool` is the image's pointer
+    // to the pool, which once made stays committed.
+    use larp_loader::frame_batch_take::Install;
+    match unsafe { larp_loader::frame_batch_take::install(take) } {
+        Install::Done => tracing::info!(
+            site = format_args!("{:#x}", t.breaks),
+            "hook: a frame batch take that finds the pool empty waits for a context and tests again (#2989)"
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame batch take already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            t.breaks
+        ),
+    }
+}
+
+#[cfg(test)]
+mod frame_batch_take_tests {
+    use super::RETAIL_BUILD;
+
+    /// The table's test of the head says what its fields say: the load of
+    /// the pool's pointer (RIP-relative), the head's offset, the empty
+    /// index compared, and the `je` to the int3.
+    #[test]
+    fn the_takes_test_names_the_pool_the_head_and_the_int3() {
+        let t = larp_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.frame_batch_take).expect("the build's entry");
+        let code = t.retest.old;
+        let rel = |at: usize| i32::from_le_bytes(code[at..at + 4].try_into().unwrap()) as i64;
+        assert_eq!(code.len(), 22);
+        // mov rcx, [rip+disp32]: the pointer to the pool.
+        assert_eq!(&code[..3], &[0x48, 0x8B, 0x0D]);
+        assert_eq!(t.retest.rva as i64 + 7 + rel(3), t.pool as i64);
+        // mov rax, [rcx+disp8]: the head.
+        assert_eq!(&code[7..10], &[0x48, 0x8B, 0x41]);
+        assert_eq!(code[10] as usize, t.free_head);
+        // cmp eax, imm32: the empty index, inside the index bits.
+        assert_eq!(code[11], 0x3D);
+        assert_eq!(rel(12) as u64, t.free_none);
+        assert_eq!(t.free_none & t.free_index, t.free_none);
+        // je rel32 to the int3.
+        assert_eq!(&code[16..18], &[0x0F, 0x84]);
+        assert_eq!(t.retest.rva as i64 + 22 + rel(18), t.breaks as i64);
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::RETAIL_BUILD;

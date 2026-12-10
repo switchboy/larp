@@ -98,6 +98,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "set Spatial sound on the playback device once (Windows Settings, System, Sound, the device), then start again; say so in a report if play.log has `hook: audio mix lock not patched`",
     },
     KnownEnd {
+        rvas: &[0x8f67e7],
+        cause: "a parallel batch of the title's job system found its small pool of contexts empty and broke at once instead of waiting; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty a few milliseconds before a context comes back",
+        what_helps: "under Wine/Proton larp catches this and waits up to 5 s for a context (play.log: `frame batch pool: a take ... found it empty`); if it still ends here, play.log says `no context came back in 5000 ms`: add your zip-logs to issue #2989",
+    },
+    KnownEnd {
         rvas: &[0x2279daa],
         cause: "the title's own streaming deadlock check: it was paused for a scripted prestream while its stream pool was full, which happens when the pool's budget is far below what the title is sized for (6 GB and 8 GB cards, or a low `stream_budget`)",
         what_helps: "set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
