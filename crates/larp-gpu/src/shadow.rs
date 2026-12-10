@@ -92,6 +92,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
+    /// whole by `draw::State::heap_buffers`; `0` means never refreshed
+    /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
+    whole_at: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -136,6 +140,8 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Its place in a heap shared with other copies (`crate::ownedslab`).
+    slab: Option<crate::ownedslab::Placed>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -1759,6 +1765,16 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Advances a monotonic frame gate where `0` means never run and `frame + 1`
+/// stamps `frame`, admitting only strictly newer frames even under
+/// out-of-order concurrent arrivals (e.g. `11, 10, 11`).
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
+fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -1795,7 +1811,16 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether this unwatched copy is due for its once-per-frame whole refresh
+    /// at `frame`, atomically advancing its monotonic stamp when admitted.
+    /// Reserving `0` for "never refreshed" admits frame `0` once while
+    /// rejecting stale and duplicate frames.
+    pub(crate) fn whole_due(&self, frame: u64) -> bool {
+        advance_whole_stamp(&self.whole_at, frame)
+    }
+
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1965,6 +1990,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -1977,6 +2003,7 @@ impl Shadow {
             uploaded: None,
             readback: None,
             held: Default::default(),
+            slab: None,
         }
     }
 
@@ -2012,7 +2039,9 @@ impl Shadow {
     /// A buffer of the title's alias pool is placed in the pool's heap
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
-    /// console, and it is not zeroed.
+    /// console, and it is not zeroed. Another copy of 1 MiB or less is
+    /// placed in a heap shared with other such copies, in a range never
+    /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
@@ -2021,6 +2050,17 @@ impl Shadow {
                 crate::poolheap::refused();
             }
             buffer
+        });
+        // Else placed with other copies (`crate::ownedslab`), zeroed as a
+        // committed buffer is.
+        let mut slab = None;
+        let pooled = pooled.or_else(|| {
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
+            let buffer = host()?
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            slab = Some(placed);
+            Some(buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -2033,6 +2073,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -5079,6 +5120,27 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+
+    #[test]
+    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
+        let whole_at = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
+
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, 0));
+
+        let whole_at = AtomicU64::new(0);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
     }
 }
 

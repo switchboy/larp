@@ -378,6 +378,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     // SAFETY: the answer buffer holds `count` entries.
     let failed = crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
@@ -475,6 +476,7 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     // SAFETY: the answer buffer holds `count` entries.
     let failed = view || crate::vmcalls::timed(
         || unsafe {
+            crate::record_stats::watch();
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
                 (first * PAGE) as *const _,
@@ -993,22 +995,21 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut others = Vec::new();
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
-            others.extend(aliases.into_iter().map(|a| a / BLOCK));
-        }
-    }
-    if others.is_empty() {
+    // The guards' lock, then the views' (the order `protect_aliases`
+    // takes them in). With no block noted clean there is none to note
+    // written: a frame reset maps some 28,000 views, of 5 to 33 or more
+    // blocks each, whose aliases are not looked up then.
+    let mut g = guards();
+    if g.clean.is_empty() {
         return;
     }
-    let mut g = guards();
-    for block in others {
+    let g = &mut *g;
+    crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
+        let block = a / BLOCK;
         if g.protected.contains(&block) && g.clean.remove(&block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+    });
 }
 
 /// Whether every block of `[at, at + len)` is one we made read-only

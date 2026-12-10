@@ -3,9 +3,11 @@
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
+//! folder (a distribution's layout), then the build tree's
+//! `target\shader-replace`, where the build compiles the replacements
+//! ([`candidates`] lists them). The folder taken is logged, with any other set
+//! that exists beside it, so a package's older shaders shadowing a local build
+//! are visible instead of inferred (#2918).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -132,6 +134,19 @@ impl std::fmt::Display for Binding {
     }
 }
 
+/// A compact key for the replacement filename's 16 hexadecimal digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ReplacementHash(u64);
+
+impl ReplacementHash {
+    fn parse(hash: &str) -> Option<Self> {
+        if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(hash, 16).ok().map(Self)
+    }
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
@@ -154,7 +169,8 @@ struct File {
 }
 
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
+    OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -164,8 +180,66 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+/// What the folder [`open`] read holds, taken just before [`read`]: its path
+/// and every file of it and of its variant folders, by name and bytes
+/// ([`folder_identity`]).
+static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// What identifies the replacements this run uses, for the pipelines' warm
+/// manifest (`pipeline::manifest`): whether they are switched off, whether
+/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(switched_off())]);
+    match FOLDER.get() {
+        None => {
+            hash.update(b"unopened");
+        }
+        Some(Err(why)) => {
+            hash.update(b"unread");
+            hash.update(why.as_bytes());
+        }
+        Some(Ok(_)) => {
+            hash.update(b"read");
+            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// The folder's path and its files and those of its variant folders
+/// ([`attach_variants`]), each by its path in the folder and its bytes, in
+/// sorted order; a file that does not read counts by its error's kind.
+fn folder_identity(dir: &Path) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(dir.as_os_str().as_encoded_bytes());
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            part(format!("{sub}: none").as_bytes());
+            continue;
+        };
+        let mut names: Vec<_> =
+            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
+        names.sort();
+        part(format!("{sub}: {}", names.len()).as_bytes());
+        for name in names {
+            part(name.as_encoded_bytes());
+            match std::fs::read(at.join(&name)) {
+                Ok(bytes) => part(&bytes),
+                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -186,7 +260,8 @@ struct Interface {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let hash = ReplacementHash::parse(hash)?;
+    files().get(&(hash, stage))
 }
 
 fn pick_heap_variant(file: &File) -> Option<&File> {
@@ -213,7 +288,11 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            folder().and_then(|dir| read(&dir))
+            folder().and_then(|dir| {
+                // Before the files load: an edit while reading changes this, so it fails closed.
+                let _ = READ_IDENTITY.set(folder_identity(&dir));
+                read(&dir).map(compact)
+            })
         })
         .as_ref()
         .map(|_| ())
@@ -224,11 +303,31 @@ pub fn open() -> Result<(), String> {
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
 fn switched_off() -> bool {
-    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| off_value(&v))
+}
+
+/// Whether a `LARP_SHADER_REPLACE` value is an off value: `0`, `off` or
+/// `none`, in any case, the spaces around it left out. (`OFF` was taken
+/// for a folder of that name, and `larp run` stopped at the start.)
+fn off_value(value: &str) -> bool {
+    let value = value.trim();
+    ["0", "off", "none"].iter().any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// The folder a `LARP_SHADER_REPLACE` value names, the spaces around it
+/// left out: a cmd line's `set X=<folder> && ...` keeps the one before
+/// `&&`, no Windows name ends in a space, and the folder with it could not
+/// be read, which stopped `larp run` at the start. Spaces alone name none
+/// (the default folders are looked for, as when it is unset).
+fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
+    match value.to_str() {
+        Some(text) => Some(text.trim()).filter(|t| !t.is_empty()).map(PathBuf::from),
+        None => Some(PathBuf::from(value)),
+    }
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
+fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
@@ -242,24 +341,82 @@ pub(super) fn missing_wide_variants() -> usize {
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first that exists of [`candidates`].
 fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
+        return Ok(dir);
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+    let looked = candidates(at);
+    let taken = first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
             looked.join(", ")
         )
-    })
+    })?;
+    // #2918: a set that lost, or that the search path never reached, was invisible.
+    tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
+    let cwd = std::env::current_dir().ok();
+    let others = other_sets(&taken, &looked, cwd.as_deref());
+    if !others.is_empty() {
+        let others: Vec<String> = others.iter().map(|d| d.display().to_string()).collect();
+        tracing::info!(
+            folders = %others.join(", "),
+            "shader replacements: these other sets exist and are not the one taken"
+        );
+    }
+    Ok(taken)
+}
+
+/// Where the replacements' folder is looked for, in order, from the
+/// executable's folder `at`: beside the executable (a distribution's
+/// layout), then the build tree's `target\shader-replace`, which `build.rs`
+/// writes: one level up from `target\<profile>\` (a plain `cargo build`,
+/// as the README builds) and two levels up from `target\<target>\<profile>\`
+/// (a build with `--target`). `build.rs` writes only `target\shader-replace`,
+/// so the folder one level up is tried only when it is `target`: under
+/// `--target` it is `target\<target>`, and a stale `shader-replace` left
+/// there must not win over the real one.
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    let up = at.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target")));
+    [Some(at), up, at.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
+}
+
+/// The first of `looked` that is a folder.
+fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
+    looked.iter().find(|d| d.is_dir()).cloned()
+}
+
+/// The sets that exist and are not `taken`: the candidates after it, and the
+/// checkout's own build output when the working directory `cwd` is a
+/// repository root -- a set a package's layout never searches, which is the
+/// one #2918's report was shadowed by. Named in the log only: the folder
+/// taken stays [`first_folder`]'s, so a distribution's install is never
+/// overridden by whichever checkout the shell happens to be in.
+fn other_sets(taken: &Path, looked: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut others: Vec<PathBuf> =
+        looked.iter().filter(|dir| dir.as_path() != taken && dir.is_dir()).cloned().collect();
+    let built = cwd
+        .and_then(checkout_build_output)
+        .filter(|built| built != taken && !others.contains(built));
+    if let Some(built) = built {
+        others.push(built);
+    }
+    others
+}
+
+/// A checkout's own `target\shader-replace`, when `cwd` is the repository root
+/// (`Cargo.toml` beside it). `build.rs` writes that folder.
+fn checkout_build_output(cwd: &Path) -> Option<PathBuf> {
+    let built = cwd.join("target").join("shader-replace");
+    (cwd.join("Cargo.toml").is_file() && built.is_dir()).then_some(built)
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -269,6 +426,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
+    // The names as this pass saw them, for the warning below (no second listing).
+    let names = file_names(&paths);
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
@@ -345,6 +504,9 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
+    if let Some(why) = nothing_usable(files.len(), &names) {
+        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    }
     Ok(files)
 }
 
@@ -365,6 +527,19 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
             None
         }
     }
+}
+
+fn compact(
+    files: HashMap<(String, &'static str), File>,
+) -> HashMap<(ReplacementHash, &'static str), File> {
+    files
+        .into_iter()
+        .map(|((hash, stage), file)| {
+            let hash =
+                ReplacementHash::parse(&hash).expect("key() validated the replacement hash");
+            ((hash, stage), file)
+        })
+        .collect()
 }
 
 /// A variant inherits the portable file's interface and structure views.
@@ -390,12 +565,77 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
     }
 }
 
+/// The file names of `paths` (those that are not valid Unicode left out).
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+}
+
+/// Whether `name` is an HLSL source, by its extension in any case.
+fn is_hlsl(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
+}
+
+/// Why a folder that gave no usable replacement deserves a warning: every
+/// program then runs as translated, and the ray tracing programs among them
+/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
+/// console's own structures, which nothing builds under host ray tracing, so
+/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// naming the HLSL sources (`shaders\replace`) in place of the compiled
+/// folder the build writes (`target\shader-replace`). `None` when something
+/// is usable.
+fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+    if usable > 0 {
+        return None;
+    }
+    let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    Some(if sources > 0 {
+        format!(
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+             name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
+             package). Without them ray traced shadows and reflections are missing"
+        )
+    } else {
+        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
+         reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
+            .to_owned()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+    let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+    let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
+    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
+    assert_eq!(nothing_usable(85, &sources), None);
+    // Any case of the extension.
+    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint() {
+    let dir = std::env::temp_dir().join(format!("larp-shader-replace-sources-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
+        std::fs::write(dir.join(name), b"// source, not a container").unwrap();
+    }
+    let files = read(&dir).expect("a readable folder");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let warning = nothing_usable(files.len(), &file_names(&paths));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.is_empty());
+    assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+}
+
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
 /// `<16 lower-case hex digits>.<stage><suffix>`.
 fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
     name.strip_suffix(suffix)
         .and_then(|stem| stem.split_once('.'))
-        .filter(|(hash, _)| hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .filter(|(hash, _)| ReplacementHash::parse(hash).is_some())
         .and_then(|(hash, stage)| STAGES.iter().find(|s| s.0 == stage).map(|s| (hash.to_owned(), s.0, s.1)))
 }
 
@@ -689,13 +929,14 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 enum NvidiaShadowPolicy {
     UseO3,
     UseOd,
-    Skip,
+    SkipByOverride,
+    SkipMissingOd,
 }
 
 /// Selects how `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) is loaded:
 /// - Only NVIDIA Blackwell (`RTX 50xx`) on `616.00..621.00` triggers `ptxas` OOM
 ///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
-///   `Skip` if `nvidia-od/` is absent).
+///   `SkipMissingOd` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
 /// - `LARP_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
@@ -718,17 +959,31 @@ fn nvidia_shadow_policy(
                 NvidiaShadowPolicy::UseO3
             };
         }
-        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::Skip,
+        Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
-            NvidiaShadowPolicy::Skip
+            NvidiaShadowPolicy::SkipMissingOd
         };
     }
     NvidiaShadowPolicy::UseO3
+}
+
+/// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
+/// already initialized. Offline `larp translate` runs without a host device and
+/// must not lazily initialize D3D12 here, because host creation mutates the
+/// process-wide `HOST_MAX_WAVE` mid-run (#3238).
+fn initialized_nvidia_shadow_info<T>(
+    cell: &std::sync::OnceLock<Option<T>>,
+    inspect: impl FnOnce(&T) -> (Option<u32>, bool),
+) -> (Option<u32>, bool) {
+    match crate::host::initialized(cell) {
+        Some(host) => inspect(host),
+        None => (None, false),
+    }
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -740,11 +995,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let host_info = crate::host::host();
-        let ver = host_info.and_then(|h| h.nvidia_driver_version());
-        let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
+        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        });
         match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
-            NvidiaShadowPolicy::Skip => {
+            NvidiaShadowPolicy::SkipByOverride => {
+                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                return None;
+            }
+            NvidiaShadowPolicy::SkipMissingOd => {
                 if let Some(version) = ver {
                     tracing::warn!(
                         hash,
@@ -752,7 +1011,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                         "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
                     );
                 } else {
-                    tracing::warn!(hash, "shader replacement skipped (LARP_NVIDIA_SHADOW_REPLACE=0)");
+                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
                 }
                 return None;
             }
@@ -834,8 +1093,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
+        let hash = ReplacementHash::parse(hash).expect("entry validated the replacement hash");
+        if !heap.contains(&hash) {
+            heap.push(hash);
         }
     }
     tracing::info!(
@@ -988,7 +1248,11 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    ReplacementHash::parse(hash).is_some_and(|hash| {
+        HEAP.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&hash)
+    })
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1018,6 +1282,106 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
+        use std::path::Path;
+        let repo = Path::new("repo");
+        let target = repo.join("target");
+        // `cargo build --release -p larp`: target\release\larp.exe, and build.rs
+        // writes target\shader-replace, one level up.
+        let plain = target.join("release");
+        assert_eq!(
+            super::candidates(&plain),
+            vec![
+                plain.join("shader-replace"),
+                target.join("shader-replace"),
+                repo.join("shader-replace"),
+            ]
+        );
+        // `--target x86_64-pc-windows-msvc`: target\<target>\release\larp.exe,
+        // two levels up, as before, and not target\<target>\shader-replace,
+        // which the build never writes.
+        let explicit = target.join("x86_64-pc-windows-msvc").join("release");
+        assert_eq!(super::candidates(&explicit), vec![explicit.join("shader-replace"), target.join("shader-replace")]);
+    }
+
+    #[test]
+    fn a_stale_target_triple_shader_replace_does_not_win_over_the_build_output() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("larp-shader-replace-order-{}-{unique}", std::process::id()));
+        let triple = repo.join("target").join("x86_64-pc-windows-msvc");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(triple.join("shader-replace")).unwrap();
+        std::fs::create_dir_all(triple.join("release")).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        let found = super::first_folder(&super::candidates(&triple.join("release")));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(found, Some(built));
+    }
+
+    #[test]
+    fn the_sets_that_lose_or_are_never_searched_are_named_and_the_taken_one_is_not() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-shader-replace-others-{}-{unique}", std::process::id()));
+        let repo = root.join("repo");
+        let package_bin = root.join("Larp").join("bin");
+        let packaged = package_bin.join("shader-replace");
+        let sibling = root.join("Larp").join("shader-replace");
+        let built = repo.join("target").join("shader-replace");
+        std::fs::create_dir_all(&packaged).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let looked = vec![packaged.clone(), sibling.clone()];
+        // Started from the checkout: its build output is named although the
+        // search path never reached it, and the candidates after `taken` too.
+        let from_checkout = super::other_sets(&packaged, &looked, Some(&repo));
+        // Started from a package: nothing of the checkout is named.
+        let from_package = super::other_sets(&packaged, &looked, Some(&package_bin));
+        // A build output that is already a candidate is not named twice.
+        let candidate_copy = super::other_sets(&packaged, &looked, Some(&repo));
+        let deduplicated = super::other_sets(&built, &[packaged.clone(), built.clone()], Some(&repo));
+        // Every set is the taken one: nothing to say.
+        let alone = super::other_sets(&packaged, std::slice::from_ref(&packaged), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(from_checkout, vec![sibling.clone(), built.clone()]);
+        assert_eq!(from_package, vec![sibling.clone()]);
+        assert_eq!(candidate_copy, from_checkout);
+        assert_eq!(deduplicated, vec![packaged]);
+        assert!(alone.is_empty());
+    }
+
+    #[test]
+    fn no_set_that_exists_is_reported_as_none() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-shader-replace-none-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let looked = vec![root.join("bin").join("shader-replace"), root.join("target").join("shader-replace")];
+        let taken = super::first_folder(&looked);
+        let others = super::other_sets(&root, &looked, Some(&root));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(taken, None);
+        assert!(others.is_empty());
+    }
+
+    #[test]
+    fn replacement_hash_uses_inline_u64_and_preserves_filename_format() {
+        assert_eq!(
+            std::mem::size_of::<super::ReplacementHash>(),
+            std::mem::size_of::<u64>()
+        );
+        let hash = super::ReplacementHash::parse("191ecaed66eea3b1").unwrap();
+        assert_eq!(hash.0, 0x191ecaed66eea3b1);
+
+        assert!(super::ReplacementHash::parse("191ECAED66EEA3B1").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3").is_none());
+        assert!(super::ReplacementHash::parse("191ecaed66eea3bZ").is_none());
+        let (parsed, stage, _) = super::key("191ecaed66eea3b1.compute.dxil", ".dxil").unwrap();
+        assert_eq!(super::ReplacementHash::parse(&parsed), Some(hash));
+        assert_eq!(stage, "compute");
+        assert!(super::key("191ECAED66EEA3B1.compute.dxil", ".dxil").is_none());
+    }
+
+    #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
         assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
@@ -1025,7 +1389,10 @@ mod tests {
 
         for drv in [61656, 61664, 61692, 61714] {
             assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false), NvidiaShadowPolicy::Skip);
+            assert_eq!(
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
+                NvidiaShadowPolicy::SkipMissingOd
+            );
         }
 
         assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
@@ -1035,8 +1402,69 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::Skip);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::Skip);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    #[test]
+    fn nvidia_shadow_info_skips_uninitialized_host_without_creating_device() {
+        use std::sync::OnceLock;
+        const H: &str = "191ecaed66eea3b1";
+
+        let uninitialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let mut called = false;
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&uninitialized, |&(v, b)| {
+            called = true;
+            (v, b)
+        });
+        assert!(!called);
+        assert!(uninitialized.get().is_none());
+        assert_eq!((ver, blackwell), (None, false));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseO3
+        );
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
+
+        let initialized: OnceLock<Option<(Option<u32>, bool)>> = OnceLock::new();
+        let _ = initialized.set(Some((Some(61714), true)));
+        let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
+        assert_eq!((ver, blackwell), (Some(61714), true));
+        assert_eq!(
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            NvidiaShadowPolicy::UseOd
+        );
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::{named_folder, off_value};
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_off_values_are_read_whatever_their_case_and_spaces() {
+        for v in ["0", "off", "none", "OFF", "Off", " None ", "0 "] {
+            assert!(off_value(v), "{v:?} turns the replacements off");
+        }
+        for v in ["1", r"D:\shaders", "offline"] {
+            assert!(!off_value(v), "{v:?} is not an off value");
+        }
+    }
+
+    #[test]
+    fn a_named_folder_is_taken_without_the_spaces_around_it() {
+        // `set LARP_SHADER_REPLACE=D:\x && larp ...` in cmd keeps the space
+        // before `&&`; Windows names never end in a space.
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace ")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
+        // Only spaces: as if unset, the default folders are looked for.
+        assert_eq!(named_folder(OsStr::new("  ")), None);
     }
 }

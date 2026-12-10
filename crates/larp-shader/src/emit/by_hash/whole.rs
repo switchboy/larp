@@ -13,6 +13,33 @@
     // deciding the extra depth samples, the flag-word epilogue at 0x54b4-0x555c) are the
     // whole console wave's with no exchange.
     (0x804b342cb4b9d1e9, Rule::LanePairs),
+    // Ten more tiled shadow variants of MiscCB's kind (`CS_ShadowRenderTiledMisc*` and
+    // `CS_ShadowRenderTiledCascadesAlpha*`): two or four console waves to a group, no LDS, no
+    // `s_barrier`, and like MiscCB no code that moves values between lanes (no DPP rows, no
+    // `v_permlanex16_b32`, `v_readlane_b32` or `v_writelane_b32`). Their wave-wide values are
+    // MiscCB's kinds: the first lane's tile word, and `s_bcnt1_i32_b64` counts of the wave's
+    // lanes: "some lane's sample is below 0" before the extra depth samples (`65de` 0x2aac /
+    // 0x4cc0, `31d7` 0x40b4 / 0x788c, `ab54` 0x4ec4, `b4b0` 0x4214 / 0x7fc8 / 0xb840 /
+    // 0xf5e0, `d7db` 0x4f84), "every lane's weights are 1.0" in the see-through ones (`31d7`
+    // 0x16bc / 0x4e94, `ab54` 0x17d0, `d7db` 0x1860), and "some lane has it set" before the
+    // first lane sets bit 14 of the tile's word (`ab54` 0x9c08, `d7db` 0x13308). Without the
+    // rule three of them (`b4b0`, `abd7`, `d7db`) come out as approximate local waves, each
+    // half-wave counting its own 32 lanes, and the other seven in MiscCB's stripped form.
+    // For the three of see-through casters without PPPC (`ab54`, `31d7`, `1d44`) that form
+    // stands on an RTX 4070 SUPER (Proton) as 16 x 16-pixel stair steps where their tiles
+    // meet the others' (an arm against a deck, the edge of a head), gone in lane pairs
+    // (#2549). All ten stay in `STRIPPED_GONE`, as MiscCB does: should lane pairs ever refuse
+    // one, its stripped form keeps its marks.
+    (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
+    (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
+    (0x56f3bf2d9388e5a7, Rule::LanePairs), // CS_ShadowRenderTiledMiscCBPPPC
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
+    (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
@@ -30,58 +57,12 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
-    // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
-    // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
-    // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
-    // HLSL's wave operations expanded by the console compiler (addresses of the first of
-    // each kind, in f133e35efed2a48a unless named; each program repeats them per cascade):
-    // - "every lane's three weights are 1.0": `v_cmp_eq_f32` x 3, `s_and_b64`,
-    //   `s_xor_b64 .., exec`, `s_bcnt1_i32_b64` and `s_cselect_b32 .., 0, 1` (0x19c8-0x1a34),
-    //   a scalar that later opens a path for the whole wave (`s_cbranch_vccz` at 0x1eb4); in
-    //   fa0bd10a35bfef3c the count is branched on at once (0x1764-0x179c);
-    // - "every lane holds the first lane's value": `v_readfirstlane_b32`, `v_cmp_eq_f32`,
-    //   `s_xor_b64 .., exec`, `s_bcnt1_i32_b64`, `s_cbranch_scc0` (0x38b8-0x38cc; 0x2554 in
-    //   20b78ee12ecdb57d): unless they do, all the wave's lanes take the wide filter, whose
-    //   result replaces the narrow one's also in the lanes that agreed (0x38d0-0x3ff8);
-    // - "some lane's sample is below 0": `v_cmp_gt_f32`, `s_bcnt1_i32_b64 .., vcc`,
-    //   `s_cbranch_scc0` (0x5c58-0x5c64; 0x40b8 in ce79e9eba7ae0348, 0x42ac in
-    //   fa0bd10a35bfef3c) around code that every lane left in EXEC then runs;
-    // - the wave's least and greatest depth ratio: `v_min_f32` / `v_max_f32` rows,
-    //   `v_permlanex16_b32`, `v_readlane_b32` at lanes 32 and 0 (0x15a74-0x15b1c; 0x11118 in
-    //   20b78ee12ecdb57d), compared to pick one path for the wave;
-    // - "some lane has it set": `s_bcnt1_i32_b64 .., vcc` and `s_cbranch_scc0` before the
-    //   wave's first lane sets bit 14 of the tile's word (0x2949c-0x2957c; 0xf7a8 in
-    //   ce79e9eba7ae0348).
-    // A half-wave deciding these for its 32 lanes gives the two halves of a block different
-    // filters. Not every lane reaches them (pixels off the target are masked at 0x164, lanes
-    // outside a cascade inside its code), and the console waves of a group branch on them
-    // each for itself, so the halves cannot meet at a group barrier either.
-    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
-    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
-    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
-    // The same family without the PPPC paths: CascadesAlphaCB (922e1d0ee1e19a85) and CascadesCB
-    // (be6ce5d849d51127). Like the four above: 8 x 16 threads (two console waves), each lane
-    // two pixels of the tile ([v1,v0] and [v20,v0] in 922e), no LDS, no `s_barrier`, the
-    // waves' only shared store the first lane's tile word. Their wave-wide values are the same
-    // kinds, at the first cascade's copy (922e; be6c):
-    // - "every lane's three weights are 1.0": `v_cmp_eq_f32 .., 1.0` x 3 to
-    //   `s_cselect_b32 s18, 0, 1` (0x1864-0x18c8), made a mask at 0x18e8 and branched on at
-    //   0x1d58 (`s_cbranch_vccz`); be6c, like 20b78ee12ecdb57d, has none;
-    // - "every lane holds the first lane's value": 0x3620-0x3634, the wide filter after it
-    //   0x3638-0x3d60 (only the shadow factor; the colour comes after, 0x3ddc-0x3dec);
-    //   0x2420-0x2434 and 0x2438-0x2b48;
-    // - "some lane's sample is below 0": 0x59a0-0x59ac; 0x47f0-0x47fc;
-    // - the wave's least and greatest depth ratio: 0xace8-0xad98 (`v_readlane_b32` at lanes 32
-    //   and 0, 0xad28-0xad90); 0x8980-0x8a30. It decides whether the second pixel's filter
-    //   (0xae9c-0x14ac8) runs;
-    // - "some lane has it set" before the first lane sets bit 14 of the tile's word:
-    //   0x14ae0-0x14b14, the store at 0x14bc0; 0x11540-0x11574, 0x11620.
-    // Their other first-lane reads are of the tile's record (0x58-0x120 in both), of the
-    // tile's flag loaded at the tile's scalar coordinates (0xae20-0xae84; 0x8ab8-0x8b1c) and
-    // of values made of scalars (0x268, 0x670, 0x3d84; be6c 0x64c, 0x1380, 0x13a4, 0x1de0).
-    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
-    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
+    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
+    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
+    // 0x7b90).
+    (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
+    (0x12b0_005a_30bc_18a9, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -147,6 +128,41 @@
     // halves' words where every thread stands. The other first-lane reads in the loops are of
     // values made of scalars (0x205c, 0x2078, 0x2114, 0x2154, 0x226c and the second copy's).
     (0xb795_3a05_b189_dfc1, Rule::WaveWideMade),
+    // CS_DeferredFallback_Fallback (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). As
+    // CS_DeferredFallbacksAlpha_SkyProbe: twice (word loop s67 = 0, 1, `s_cmp_eq_u32 s67, 2` at
+    // 0x313c; again at 0x3b30-0x3e5c, `s_cmp_eq_u32 s38, 2` at 0x3e5c) each lane loads its
+    // probe-cell word (`image_load` of a 3D mask, 0x2df8 / 0x3b30), the wave ORs them
+    // (0x2e08-0x2e50 / 0x3b40-0x3b88: `s_or_saveexec_b64 .., -1`, DPP `v_or_b32` rows,
+    // `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0) and walks the OR's bits
+    // (`s_ff1_i32_b32` 0x2e9c / 0x3bcc, `s_xor_b32` with the bit, until one is left: 0x3128 /
+    // 0x3e48) with every lane in EXEC blending each probe: no lane tests its own bit. A
+    // half-wave's OR blends the upper four rows of a tile with other probes than the lower four.
+    // The walks stand behind per-lane skips (0x2d64, 0x2d90; 0x3a9c, 0x3ac8). The other
+    // first-lane reads in the loops are of values made of scalars (0x2e74, 0x2f2c, 0x2f64). Its
+    // only end is at 0x59a0.
+    (0x40bc_5fd0_52ac_fdf4, Rule::WaveWideMade),
+    // CS_DeferredFallback_BVH and _Voxels: the same code at other offsets (BVH: ORs at 0x2e40 and
+    // 0x3b78, walks to 0x3160 / 0x3e80, word loops to 0x3174 / 0x3e94, end 0x59d8; Voxels: ORs at
+    // 0x2e48 and 0x3b80, walks to 0x3168 / 0x3e88, word loops to 0x317c / 0x3e9c, end 0x59e0).
+    (0xf8f7_1293_0c60_6707, Rule::WaveWideMade),
+    (0x294e_7cdd_91eb_d1f1, Rule::WaveWideMade),
+    // CS_Gather (8 x 8 x 1). The OR over the wave of the lanes' word masks (3D `image_load` 0x2530,
+    // OR 0x253c-0x2584) gives the words to visit (`s_ff1_i32_b32` 0x25ac to 31 - `s_flbit` 0x25a8;
+    // the word loop 0x25d0-0x2af8, `s_add_i32 s43, s43, 1`, at most 32 rounds); per word the OR of
+    // the lanes' cell words (0x25e0, 0x25ec-0x2634) is walked bit by bit (0x2658-0x2aec, until one
+    // bit is left: at most 32 rounds) with every lane in EXEC weighing each probe. The wave's
+    // minimum and maximum bin (0x4e70, 0x4ec4) bound a word loop over own bits (0x4f90-). Its only
+    // end is at 0x7380, after the last exchange (0x5068).
+    (0xb271_1644_ca55_66cc, Rule::WaveWide),
+    // CS_Gather_Reference: the same walks (word ORs at 0x23b4, cell ORs at 0x2464, bit walk to
+    // 0x2960, word loop to 0x2970); its only end is at 0x75c8.
+    (0x0903_8027_4598_5664, Rule::WaveWide),
+    // CS_ResolveVBuffer_Voxels (8 x 8 x 1). Two probe walks as CS_DeferredFallback_*: 3D cell words
+    // (0x41a0 / 0x4f18) ORed over the wave (0x41ac / 0x4f24), walked bit by bit (0x423c-0x44c8 /
+    // 0x4fbc-0x5238) with every lane in EXEC weighing each probe, in word loops of two rounds
+    // (`s_cmp_eq_u32 s51, 2` 0x44dc, `s41, 2` 0x524c). The light loop before them (OR 0x174c, eight
+    // rounds to 0x30ac) tests each lane's own bit (0x17dc-0x17e0). Its only end is at 0x655c.
+    (0xa893_b565_f109_94b2, Rule::WaveWide),
     // CS_ClusterLightsWorldSpace (4 x 4 x 4). The wave is used as 64 workers: lane n tests
     // light base + n against the bounds of the group's 4 x 4 x 4 block, built from the first
     // lane's position (0x181c-0x1824, 0x237c-0x2384); the lanes' answers are read as one
@@ -157,6 +173,9 @@
     // holds it. The block's extents (0x100, 0x258, 0x3a8, 0x18a8, 0x2408) and each light's
     // record (0x1af8-0x1f70, 0x2658-0x2ad0) are made of scalars.
     (0xd3e5_b737_ea7c_c150, Rule::WaveWideMade),
+    // CS_ClusterLightsWorldSpaceIntensityBased: the code of CS_ClusterLightsWorldSpace
+    // (d3e5b737ea7cc150), instruction for instruction at the same offsets.
+    (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
     // CS_IrradianceCache_Shade (64 x 1 x 1: one console wave per group, one lane per texel of
     // a probe's 8 x 8 map). Offsets are this program's.
     // - Volume loops (wave OR at 0xa668, 0xb410, 0xded8, 0xec08, 0x11b80, 0x12880; each inside
@@ -173,10 +192,13 @@
     //   0x92e4): each lane works only at its own bits (`v_and_b32 v66, s77, v65`,
     //   `v_cmpx_ne_u32` 0x728c-0x7290), but they stand inside the regions above.
     // On the console the wave stands at each OR as long as one lane is in it, so the OR has the
-    // whole wave's bits. Here the 42 branches around these places (0x868 ... 0x147ac) are
+    // whole wave's bits. Here the 35 branches around these places (0x868 ... 0x12804) are
     // taken by the whole console wave: both host waves vote, walk the region together (lanes
     // outside EXEC under their guard, as on the console), and exchange the OR and the loop's
-    // first-lane reads. Every loop with an exchange in it is bounded by
+    // first-lane reads. Among them the `s_cbranch_vccnz` at 0x9f4, around no OR: its region
+    // holds the first-lane read (`v_readfirstlane_b32 s18, v18`, 0xa24) of the scalar the
+    // branch at 0x5ff4 goes by (parked in v113 lane 11, back at 0x5fe4), whose region holds
+    // the branch at 0x713c. Every loop with an exchange in it is bounded by
     // its code, whatever the data: 2 or 8 rounds outside, and inside, a walk over the bits of a
     // 32-bit OR that stops when one bit is left (33 rounds at most, even for a zero). No lane
     // ends before the last exchange (the program's only ends are at 0x14df0 and 0x14e60, after
@@ -184,8 +206,9 @@
     (0xa53a_7977_fe76_2268, Rule::WaveWide),
     // CS_IrradianceCache_ShadeSecondary: the same code at other offsets (volume ORs at 0x8c20,
     // 0x99b0, 0xc478, 0xd1a8, 0xffd8, 0x10cd8; light ORs at 0x5a34, 0xa94c, 0xe0f0; loops
-    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 41
-    // branches taken by the wave. Its only end is at 0x13164.
+    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 34
+    // branches taken by the wave (0x834 ... 0x10c5c): Shade's, but for the `s_cbranch_vccnz`
+    // at 0x9f4. Its only end is at 0x13164.
     (0xbe14_e72d_8636_2031, Rule::WaveWide),
     // CS_Tiling_Generate_Opaque (64 x 1 x 1: one 8 x 8 half-resolution tile per console wave).
     // Wave-wide values:
