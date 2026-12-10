@@ -429,6 +429,30 @@ impl Module {
         }
     }
 
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
         self.insts.iter().filter_map(move |inst| {
@@ -450,6 +474,25 @@ impl Module {
             let mask = if store { self.int_value(*args.last()?) } else { None };
             Some((name, props, mask))
         })
+    }
+
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
