@@ -18,6 +18,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod ringtest;
 mod run;
 mod shader;
 mod startup_report;
