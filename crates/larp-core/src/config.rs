@@ -24,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -78,6 +77,20 @@ fn unquoted(value: &str) -> &str {
     value.trim().trim_matches('"').trim()
 }
 
+/// The path variable `name` as [`Config::load`] reads it ([`env_path_value`]):
+/// `None` when unset, or empty once its spaces and quotes are gone.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
+}
+
+/// An environment value as a path: surrounding spaces and quotes go, as cmd
+/// keeps them (`set LARP_CACHE_DIR="D:\my cache"`); a value that is no
+/// Unicode is taken as it is. Empty after that, as unset.
+fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
+}
+
 /// Returns `dir` as an absolute path, creating it, after checking that it is
 /// outside the source tree: a cache folder kept elsewhere than under the
 /// cache's root.
@@ -90,12 +103,28 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
 
 /// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
+    let base = default_base(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+/// The folder [`default_dir`] is under: `LOCALAPPDATA`, else
+/// `XDG_CACHE_HOME`, else `.cache` in `HOME`. A value that is empty or not
+/// absolute is as unset (the XDG base directory rule), so the folders are
+/// never made relative to whatever folder larp was started in.
+fn default_base(
+    local: Option<&OsStr>,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let absolute = |v: Option<&OsStr>| v.map(PathBuf::from).filter(|p| p.is_absolute());
+    absolute(local)
+        .or_else(|| absolute(xdg))
+        .or_else(|| absolute(home).map(|h| h.join(".cache")))
 }
 
 #[cfg(test)]
@@ -178,6 +207,23 @@ mod tests {
         assert_eq!(pipelines_override(env("\"\""), None), None);
     }
 
+    /// A plain, unquoted value passes through byte-identical.
+    #[test]
+    fn a_plain_environment_value_is_taken_as_it_is() {
+        assert_eq!(env_path_value(OsStr::new(r"D:\pso")), Some(PathBuf::from(r"D:\pso")));
+    }
+
+    /// cmd keeps the quotes of `set LARP_CACHE_DIR="D:\my pso"`; the value is
+    /// read as `pipelines_override` reads it, and quotes alone are as unset.
+    #[test]
+    fn an_environment_path_value_is_trimmed_and_unquoted() {
+        assert_eq!(
+            env_path_value(OsStr::new("\"D:\\my pso\"")),
+            Some(PathBuf::from(r"D:\my pso"))
+        );
+        assert_eq!(env_path_value(OsStr::new("\"\"")), None);
+    }
+
     /// A folder of this test's own under the system's temporary folder.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-core-config-{name}-{}", std::process::id()));
@@ -202,6 +248,30 @@ mod tests {
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An empty `XDG_CACHE_HOME` (exported blank by some session scripts)
+    /// or `LOCALAPPDATA` is as unset, and a relative one is ignored, as the
+    /// XDG base directory rule asks: the folders must not land relative to
+    /// the current folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_or_relative_base_folder_is_as_unset() {
+        let home = env("/home/u");
+        let cache = Some(PathBuf::from("/home/u/.cache"));
+        assert_eq!(default_base(None, env(""), home), cache);
+        assert_eq!(default_base(env(""), None, home), cache);
+        assert_eq!(default_base(env(""), env(""), home), cache);
+        assert_eq!(default_base(None, env("cache"), home), cache);
+        assert_eq!(default_base(None, None, env("")), None);
+        assert_eq!(
+            default_base(None, env("/xdg"), home),
+            Some(PathBuf::from("/xdg"))
+        );
+        assert_eq!(
+            default_base(env("/local"), env("/xdg"), home),
+            Some(PathBuf::from("/local"))
+        );
     }
 
     #[test]
